@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 from xml.etree import ElementTree
 
-from src.document_intelligence.file_search import FileSearchEngine
+from src.document_intelligence.file_search import FileSearchEngine, extract_explicit_file_path
 from src.intelligence.ollama_client import OllamaClient
+from src.intelligence.gemini_client import GeminiClient
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,19 @@ class DocumentAnswerService:
             return "অনুমোদিত drive-গুলোতে মেলা PDF বা DOCX ফাইল পাওয়া যায়নি। ফাইলের নাম বা drive উল্লেখ করে আবার বলুন।"
         if readable == 0:
             return "PDF/Word ফাইল পাওয়া গেছে, কিন্তু সেগুলো পড়া যায়নি। ফাইলটি নষ্ট, password-protected, বা unsupported হতে পারে।"
+        if not evidence and explicit_path and any(
+            w in command.lower() for w in ("summary", "সামারি", "সারাংশ", "পড়ো", "পড়ো", "read", "বলো", "দেখো")
+        ):
+            # When user pointed directly at a file asking to read/summarize it, use leading sections
+            for path in candidates[:1]:
+                try:
+                    for location, text in cls._extract_sections(path)[:3]:
+                        cleaned = text.strip()
+                        if cleaned:
+                            evidence.append(DocumentEvidence(path, location, cleaned[:3500], 1.0))
+                except Exception:
+                    pass
+
         if not evidence:
             return "ফাইল পাওয়া গেছে, কিন্তু প্রশ্নের সঙ্গে মেলা পড়ার মতো text পাওয়া যায়নি। স্ক্যান করা PDF হলে OCR লাগতে পারে।"
 
@@ -107,6 +121,8 @@ class DocumentAnswerService:
         context = "\n\n".join(context_parts)[:cls.MAX_CONTEXT_CHARS]
         model = OllamaClient()
         answer = model.answer_from_context(question, context) if model.is_available() else None
+        if not answer:
+            answer = cls._answer_with_gemini(question, context)
         citations = ", ".join(
             f"{item.path.name} ({item.location})"
             for item in evidence[:3]
@@ -117,7 +133,7 @@ class DocumentAnswerService:
         else:
             excerpt = evidence[0]
             result = (
-                "স্থানীয় AI model দিয়ে উত্তর তৈরি করা যায়নি। ডকুমেন্টে পাওয়া প্রাসঙ্গিক অংশ: "
+                "স্থানীয় ও ক্লাউড AI model দিয়ে উত্তর তৈরি করা যায়নি। ডকুমেন্টে পাওয়া প্রাসঙ্গিক অংশ: "
                 f"“{excerpt.text[:900]}”\nসূত্র: {excerpt.path} ({excerpt.location})"
             )
         if scan_limit_reached:
@@ -142,14 +158,25 @@ class DocumentAnswerService:
 
     @classmethod
     def _extract_sections(cls, path: Path) -> list[tuple[str, str]]:
-        if path.suffix.lower() == ".pdf":
+        suffix = path.suffix.lower()
+        if suffix in {".txt", ".md"}:
+            return [("full text", path.read_text(encoding="utf-8", errors="ignore"))]
+
+        if suffix == ".pdf":
             import fitz
 
+            sections: list[tuple[str, str]] = []
             with fitz.open(str(path)) as document:
-                return [
-                    (f"page {index + 1}", page.get_text("text") or "")
-                    for index, page in enumerate(document)
-                ]
+                for index, page in enumerate(document):
+                    text = (page.get_text("text") or "").strip()
+                    if not text:
+                        try:
+                            from src.document_agent.pymupdf_reader import PyMuPDFReader
+                            text = PyMuPDFReader.ocr_scanned_page(page).strip()
+                        except Exception:
+                            pass
+                    sections.append((f"page {index + 1}", text))
+            return sections
 
         with zipfile.ZipFile(path) as archive:
             document_xml = ElementTree.fromstring(archive.read("word/document.xml"))
@@ -167,8 +194,30 @@ class DocumentAnswerService:
         return sections
 
     @classmethod
+    def _answer_with_gemini(cls, question: str, evidence: str) -> Optional[str]:
+        """Answers from document passages via Gemini REST when local Ollama is unavailable."""
+        try:
+            gc = GeminiClient()
+            if not gc.is_available():
+                return None
+            return gc.generate_text(
+                prompt=f"Question:\n{question}\n\nDocument passages:\n{evidence}",
+                system_prompt=(
+                    "Use ONLY the supplied document passages as evidence. Answer clearly in Bengali "
+                    "(or the question's language). Cite source filenames/pages. If the passages contain "
+                    "assignment questions, solve them step-by-step."
+                ),
+                temperature=0.2,
+            )
+        except Exception:
+            return None
+
+    @classmethod
     def _extract_question(cls, command: str) -> str:
         question = command.strip()
+        raw_doc_path = extract_explicit_file_path(question, cls.ALLOWED_EXTENSIONS | {".txt", ".md"})
+        if raw_doc_path:
+            question = re.sub(re.escape(raw_doc_path), " ", question, flags=re.IGNORECASE)
         file_hint = cls._extract_file_hint(question)
         if file_hint:
             question = re.sub(re.escape(file_hint), " ", question, flags=re.IGNORECASE)
@@ -185,20 +234,18 @@ class DocumentAnswerService:
             flags=re.IGNORECASE,
         )
         question = re.sub(r"\b(?:pdf|docx|word file|ডকুমেন্ট|ফাইল)\b", " ", question, flags=re.IGNORECASE)
-        return re.sub(r"\s+", " ", question).strip(" .,:;")
+        cleaned = re.sub(r"\s+", " ", question).strip(" \"'.,:;।")
+        if not cleaned and raw_doc_path:
+            return f"Summarize the main points of {Path(raw_doc_path).name}"
+        return cleaned
 
     @staticmethod
     def _extract_document_path(command: str) -> Optional[Path]:
-        match = re.search(
-            r"(?:(?:[A-Za-z]:[\\/])[^\"'\r\n]+|[^\"'\r\n]*?)\.(?:pdf|docx)\b",
-            command,
-            flags=re.IGNORECASE,
-        )
-        if not match:
+        raw = extract_explicit_file_path(command, DocumentAnswerService.ALLOWED_EXTENSIONS | {".txt", ".md"})
+        if not raw:
             return None
-        raw_path = match.group(0).strip().strip("\"' .,")
-        candidate = Path(raw_path)
-        return candidate if candidate.is_absolute() else None
+        candidate = Path(raw)
+        return candidate if candidate.is_absolute() else (candidate.resolve() if candidate.exists() else None)
 
     @staticmethod
     def _extract_file_hint(command: str) -> str:

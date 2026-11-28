@@ -115,16 +115,18 @@ class TestVoiceTypingScope(unittest.TestCase):
         self.assertNotIn("ACTION_DOCUMENT_QA", service.speak.call_args.args[0])
         thread.return_value.start.assert_called_once()
 
-    def test_unrecognized_marker_cannot_reach_legacy_action_engine(self):
+    def test_unknown_command_uses_hybrid_decision_engine_gracefully(self):
         service = self._service(typing_mode=False)
         service.decision_engine = Mock()
+        service.decision_engine.process_query.return_value = (None, "বাংলাদেশের রাজধানী ঢাকা।")
         with patch(
             "src.agent_service.CommandProcessor.process_command",
             return_value="UNKNOWN_COMMAND",
         ):
-            service.process_results("unsupported command")
+            service.process_results("বাংলাদেশের রাজধানী কী?")
 
-        service.decision_engine.process_query.assert_not_called()
+        service.decision_engine.process_query.assert_called_once_with("বাংলাদেশের রাজধানী কী?")
+        service.speak.assert_called_once_with("বাংলাদেশের রাজধানী ঢাকা।", start_listening_after=True)
 
     def test_command_response_is_visible_in_the_ui(self):
         service = self._service(typing_mode=False)
@@ -143,19 +145,22 @@ class TestVoiceMateBridgeScope(unittest.TestCase):
         bridge = VoiceMateBridge(agent=None)
         bridge.send_command = Mock(return_value={"status": "ok"})
 
-        result = bridge.run_toolkit_action("assignment_solver", "solve a file")
-
-        self.assertEqual(result["status"], "error")
+        for removed in ("website_builder", "ai_coder", "developer_canvas", "n8n_workflow", "api_gateway", "langgraph_brain"):
+            result = bridge.run_toolkit_action(removed, "test")
+            self.assertEqual(result["status"], "error", f"Expected error for removed toolkit: {removed}")
         bridge.send_command.assert_not_called()
 
-    def test_bridge_maps_allowed_price_action_to_scoped_command(self):
+    def test_bridge_maps_allowed_price_and_document_actions(self):
         bridge = VoiceMateBridge(agent=None)
         bridge.send_command = Mock(return_value={"status": "ok"})
 
         result = bridge.run_toolkit_action("product_price", "HP laptop")
-
         self.assertEqual(result["status"], "ok")
-        bridge.send_command.assert_called_once_with("price of HP laptop")
+        bridge.send_command.assert_called_with("price of HP laptop")
+
+        result_qa = bridge.run_toolkit_action("document_qa", r"D:\notes.pdf কী লেখা আছে?")
+        self.assertEqual(result_qa["status"], "ok")
+        bridge.send_command.assert_called_with(r"D:\notes.pdf কী লেখা আছে?")
 
     def test_bridge_reports_command_processing_errors(self):
         agent = Mock()
@@ -242,12 +247,14 @@ class TestLocalDocumentAnswers(unittest.TestCase):
         self.assertIn("Plants use light", result)
         self.assertIn("science.docx", result)
 
-    def test_reports_local_evidence_when_ollama_is_unavailable(self):
+    def test_reports_local_evidence_when_models_are_unavailable(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             self._write_docx(root / "science.docx")
-            with patch("src.document_intelligence.document_answer_service.OllamaClient") as ollama:
+            with patch("src.document_intelligence.document_answer_service.OllamaClient") as ollama, \
+                 patch("src.document_intelligence.document_answer_service.GeminiClient") as gemini:
                 ollama.return_value.is_available.return_value = False
+                gemini.return_value.is_available.return_value = False
                 result = DocumentAnswerService.answer(
                     "answer from document: what is photosynthesis?",
                     roots=[root],
@@ -256,6 +263,35 @@ class TestLocalDocumentAnswers(unittest.TestCase):
         self.assertIn("AI model দিয়ে উত্তর তৈরি করা যায়নি", result)
         self.assertIn("stored chemical energy", result)
         self.assertIn("science.docx", result)
+
+    def test_direct_windows_file_path_routing_and_resolution(self):
+        from src.command_processor import CommandProcessor
+        from src.document_agent.document_task_runner import DocumentTaskRunner
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            doc_path = Path(temp_dir) / "My Lecture 01.docx"
+            self._write_docx(doc_path)
+
+            # 1. Bare path typed into chat -> Document Reader
+            res_bare = CommandProcessor.process_command(str(doc_path))
+            self.assertEqual(res_bare, f"ACTION_DOCUMENT_TASK|{doc_path}")
+            self.assertEqual(DocumentTaskRunner.resolve_document_path(str(doc_path)), doc_path)
+
+            # 2. Path + Question -> Document Q&A with extracted path & answer
+            qa_cmd = f'"{doc_path}" থেকে what is photosynthesis উত্তর দাও'
+            res_qa = CommandProcessor.process_command(qa_cmd)
+            self.assertTrue(res_qa.startswith("ACTION_DOCUMENT_QA|"))
+            with patch("src.document_intelligence.document_answer_service.OllamaClient") as ollama, \
+                 patch("src.document_intelligence.document_answer_service.GeminiClient") as gemini:
+                ollama.return_value.is_available.return_value = False
+                gemini.return_value.is_available.return_value = False
+                ans = DocumentAnswerService.answer(qa_cmd)
+            self.assertIn("stored chemical energy", ans)
+            self.assertIn("My Lecture 01.docx", ans)
+
+            # 3. Nonexistent explicit drive path fails honestly instead of returning wrong DOCS_DIR file
+            missing_path = str(Path(temp_dir) / "does_not_exist_12345.pdf")
+            self.assertIsNone(DocumentTaskRunner.resolve_document_path(missing_path))
 
 
 if __name__ == "__main__":

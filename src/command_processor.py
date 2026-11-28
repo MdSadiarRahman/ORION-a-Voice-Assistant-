@@ -3,10 +3,12 @@ VoiceMate Laptop Agent - Command Processor Module.
 Parses, interprets and routes all Bengali and English voice/text commands
 for the laptop assistant.
 """
+import os
 import re
 import unicodedata
 import urllib.parse
 from typing import Optional, Tuple
+from src.document_intelligence.file_search import extract_explicit_file_path
 from src.helpers.app_helper import AppHelper
 from src.helpers.contact_helper import ContactHelper
 from src.helpers.date_helper import DateHelper
@@ -94,6 +96,14 @@ class CommandProcessor:
         if cls.is_greeting(cmd) and len(cmd.split()) <= 2:
             return "হ্যালো! আমি ভয়েস মেট, আপনার ল্যাপটপ অ্যাসিস্ট্যান্ট। বলুন আমি আপনাকে কিভাবে সাহায্য করতে পারি?"
 
+        # ০. সিস্টেমেটিক ইন্টারেক্টিভ ওয়ার্কফ্লো (YouTube, Google Search, WhatsApp, Telegram)
+        from src.helpers.interactive_workflows import FeatureWorkflowHub
+        wf_channel = FeatureWorkflowHub.detect_stateless_workflow(command)
+        if wf_channel == "youtube":
+            return f"ACTION_YOUTUBE_WORKFLOW|{command.strip()}"
+        if wf_channel is not None:
+            return f"ACTION_WORKFLOW|{command.strip()}"
+
         # ১. টাইপিং মোড
         typing_keywords = ["টাইপিং", "টাইপ", "লিখুন", "typing"]
         if any(cls.contains_word(cmd, kw) for kw in typing_keywords) and "বন্ধ" not in cmd:
@@ -113,23 +123,41 @@ class CommandProcessor:
                 task_clean = cmd
             return f"ACTION_BROWSER_TASK|{task_clean}"
 
-        
-
+        # ২a. সরাসরি ফাইলের পাথ দিলে (যেমন: D:\folder\file.pdf বা পাথ + প্রশ্ন/কমান্ড)
+        explicit_path = extract_explicit_file_path(command)
+        if explicit_path:
+            ext = os.path.splitext(explicit_path)[1].lower()
+            if any(w in cmd for w in ["অ্যাসাইনমেন্ট", "এসাইনমেন্ট", "assignment", "হোমওয়ার্ক", "homework", "সলভ", "solve", "সমাধান"]):
+                return f"ACTION_ASSIGNMENT_TASK|{command.strip()}"
+            if ext in {".xlsx", ".pptx", ".csv"} or any(w in cmd for w in ["ডকলিং", "docling", "চাংক", "chunk", "টেবিল", "table"]):
+                return f"ACTION_DOCLING_TASK|{explicit_path}"
+            if ext in {".pdf", ".docx", ".txt", ".md"} and any(
+                w in cmd for w in ["উত্তর", "answer", "question", "প্রশ্ন", "কী", "কি", "what", "how", "why", "explain", "ব্যাখ্যা", "থেকে", "from"]
+            ):
+                return f"ACTION_DOCUMENT_QA|{command.strip()}"
+            return f"ACTION_DOCUMENT_TASK|{explicit_path}"
 
         # ২b. অ্যাসাইনমেন্ট সলভার এজেন্ট (Direct Assignment Routing)
-        assignment_kws = [
-            "অ্যাসাইনমেন্ট", "এসাইনমেন্ট", "assignment", "হোমওয়ার্ক", "homework", "প্রশ্নপত্র",
-            "সলভ", "solve", "সমাধান", "উত্তর", "answer", "প্রশ্নের উত্তর",
-            "question solve", "question answer", "পিডিএফ", "pdf",
-            "পরীক্ষার প্রশ্ন", "পড়াশোনা", "পড়া", "study help"
+        assignment_core_kws = [
+            "অ্যাসাইনমেন্ট", "এসাইনমেন্ট", "assignment", "হোমওয়ার্ক", "homework",
+            "প্রশ্নপত্র", "question solve", "question answer", "পরীক্ষার প্রশ্ন",
+            "পড়াশোনা", "study help", "সলভ", "solve", "সমাধান"
         ]
+        assignment_doc_kws = ["পিডিএফ", "pdf", "উত্তর", "answer", "পড়া"]
         assignment_action_kws = [
             "সলভ", "solve", "সমাধান", "উত্তর", "answer", "করো", "করে", "দাও",
             "বলো", "help", "লিখো", "write", "বানাও", "create", "তৈরি"
         ]
-        has_assignment_kw = any(kw in cmd for kw in assignment_kws)
+        is_local_search_or_read = (
+            any(w in cmd for w in ["খুঁজে", "খুঁজো", "খুঁজুন", "find", "search", "সামারি", "summarize", "পড়ো", "পড়ো", "পড়ে", "পড়ে", "read"])
+            and not any(w in cmd for w in ["অ্যাসাইনমেন্ট", "এসাইনমেন্ট", "assignment", "হোমওয়ার্ক", "homework", "সলভ", "solve", "সমাধান"])
+        )
+        has_assignment_kw = any(kw in cmd for kw in assignment_core_kws) or (
+            any(kw in cmd for kw in assignment_doc_kws)
+            and any(w in cmd for w in ["সলভ", "solve", "সমাধান", "উত্তর", "answer", "অ্যাসাইনমেন্ট", "assignment", "হোমওয়ার্ক", "homework"])
+        )
         has_assignment_action = any(kw in cmd for kw in assignment_action_kws)
-        if has_assignment_kw and has_assignment_action:
+        if not is_local_search_or_read and has_assignment_kw and has_assignment_action:
             task_clean = cmd
             for kw in ["অ্যাসাইনমেন্ট", "এসাইনমেন্ট", "assignment", "হোমওয়ার্ক", "homework"]:
                 task_clean = task_clean.replace(kw, "")
@@ -138,8 +166,8 @@ class CommandProcessor:
                 task_clean = cmd
             return f"ACTION_ASSIGNMENT_TASK|{task_clean}"
 
-        # ২c. অটোনোমাস মাল্টি-স্টেপ টাস্ক প্ল্যানার (Assignment, Website Development, Deep Research)
-        if any(w in cmd for w in ["assignment", "অ্যাসাইনমেন্ট", "website", "ওয়েবসাইট", "রিসার্চ রিপোর্ট", "research report"]) and any(w in cmd for w in ["বানিয়ে", "তৈরি", "build", "create", "সলভ", "solve", "সমাধান", "docx", "pdf", "রিসার্চ", "report"]):
+        # ২c. অটোনোমাস অ্যাসাইনমেন্ট ও ডিপ রিসার্চ ওয়ার্কফ্লো
+        if any(w in cmd for w in ["assignment", "অ্যাসাইনমেন্ট", "রিসার্চ রিপোর্ট", "research report"]) and any(w in cmd for w in ["সলভ", "solve", "সমাধান", "docx", "pdf", "রিসার্চ", "report"]):
             if cls._decision_engine is None:
                 from src.intelligence.decision_engine import HybridDecisionEngine
                 cls._decision_engine = HybridDecisionEngine()
@@ -175,6 +203,16 @@ class CommandProcessor:
             doc_query = doc_query.strip()
             return f"ACTION_DOCUMENT_TASK|{doc_query}"
 
+        # ৪খ. ডকুমেন্ট প্রশ্নোত্তর (PDF / Word ফাইল খুঁজে বা ড্রাইভ থেকে উত্তর)
+        qa_doc_terms = (".pdf", ".docx", "পিডিএফ", "pdf", "word", "ওয়ার্ড", "ওয়ার্ড", "ডকুমেন্ট", "document")
+        qa_action_terms = ("উত্তর", "answer", "প্রশ্ন", "question", "from", "থেকে")
+        if (
+            any(t in cmd for t in qa_doc_terms)
+            and any(a in cmd for a in qa_action_terms)
+            and not any(w in cmd for w in ["খুঁজে দাও", "খুঁজো", "খুঁজুন", "সলভ", "solve", "সমাধান", "অ্যাসাইনমেন্ট", "assignment"])
+        ):
+            return f"ACTION_DOCUMENT_QA|{command.strip()}"
+
         # ৫. ডিটারমিনিস্টিক ওয়েব অটোমেশন ও মিডিয়া প্লেয়ার (Powered by Playwright & YouTube Resolver)
         playwright_kws = [
             "প্লে করো", "ইউটিউবে প্লে", "গান প্লে করো", "ভিডিও প্লে করো", "গান বাজাও", "গান চালাও",
@@ -198,78 +236,31 @@ class CommandProcessor:
                 task_clean = cmd
             return f"ACTION_PLAYWRIGHT_TASK|{task_clean}"
 
-        # ৫. ওপেনহ্যান্ডস এজেন্ট ক্যানভাস ও ডেভেলপার অপারেশন (Powered by OpenHands)
-        canvas_kws = [
-            "ক্যানভাস খোলো", "ক্যানভাস চালু", "ওপেনহ্যান্ডস", "agent canvas", "open canvas",
-            "কোড অডিট", "কোড রিভিউ", "code review", "code audit", "সিনট্যাক্স চেক",
-            "গিট স্ট্যাটাস", "git status", "ফাইল ট্রি", "file tree", "প্রোজেক্ট স্ট্রাকচার",
-            "টার্মিনালে চালাও", "টার্মিনাল কমান্ড"
-        ]
-        if any(kw in cmd for kw in canvas_kws):
-            task_clean = cmd
-            for kw in ["ওপেনহ্যান্ডস", "ক্যানভাস"]:
-                task_clean = task_clean.replace(kw, "")
-            task_clean = task_clean.strip()
-            if not task_clean:
-                task_clean = cmd
-            return f"ACTION_CANVAS_TASK|{task_clean}"
+        # ৯খ. প্রোডাক্ট প্রাইস সার্চ (Star Tech / UCC / Global Brand / Ryans)
+        from src.intelligence.requested_feature_router import RequestedFeatureRouter
+        if any(pt in cmd for pt in RequestedFeatureRouter._PRICE_TERMS):
+            product_q = RequestedFeatureRouter._extract_product_query(command)
+            if product_q:
+                return f"ACTION_PRODUCT_PRICE|{product_q}"
 
-        # ৬. এআই পেয়ার প্রোগ্রামার ও কোড এডিটিং (Powered by Aider)
-        coder_kws = [
-            "রেপো ম্যাপ", "repo map", "কোড ম্যাপ", "কোড এডিট করো", "কোড এডিট",
-            "সার্চ রিপ্লেস", "search replace", "কোড রোলব্যাক", "কোড আনডু",
-            "code rollback", "aider", "এইডার"
-        ]
-        if any(kw in cmd for kw in coder_kws) or "<<<<<<< search" in cmd:
-            task_clean = cmd
-            for kw in ["এইডার", "aider"]:
-                task_clean = task_clean.replace(kw, "")
-            task_clean = task_clean.strip()
-            if not task_clean:
-                task_clean = cmd
-            return f"ACTION_CODER_TASK|{task_clean}"
+        # ৯গ. লোকাল পিসি ফাইল সার্চ (Google সার্চে যাওয়ার আগে চেক)
+        local_file_nouns = ["ফাইল", "file", "পিডিএফ", "pdf", "docx", "ডকুমেন্ট", "document", "রিজিউম", "resume", "cv", "নোটস", "notes"]
+        local_file_verbs = ["খুঁজে দাও", "খুঁজো", "খুঁজুন", "দেখাও", "find", "search"]
+        if (
+            any(fn in cmd for fn in local_file_nouns)
+            and any(fv in cmd for fv in local_file_verbs)
+            and not any(w in cmd for w in ["google", "গুগল", "youtube", "ইউটিউব"])
+        ):
+            return f"ACTION_FIND_FILE|{command.strip()}"
 
-        # ৭. এনএইটেন ইউনিভার্সাল ওয়ার্কফ্লো অটোমেশন (Powered by n8n)
-        n8n_kws = [
-            "এনএইটেন", "n8n", "অটোমেশন ফ্লো", "ওয়ার্কফ্লো", "workflow", "ওয়েবহুক", "webhook",
-            "নোশনে পাঠাও", "গুগল শিটে সেভ", "স্ল্যাকে পাঠাও", "টেলিগ্রামে মেসেজ"
-        ]
-        if any(kw in cmd for kw in n8n_kws):
-            task_clean = cmd
-            for kw in ["এনএইটেন", "n8n"]:
-                task_clean = task_clean.replace(kw, "")
-            task_clean = task_clean.strip()
-            if not task_clean:
-                task_clean = cmd
-            return f"ACTION_N8N_TASK|{task_clean}"
-
-        # ৮. ফাস্টএপিআই গেটওয়ে ও ব্যাকএন্ড সার্ভার (Powered by FastAPI)
-        api_kws = [
-            "এপিআই সার্ভার", "api server", "ফাস্টএপিআই", "fastapi", "এপিআই চালু", "সার্ভার চালু",
-            "এপিআই ওপেন", "এপিআই ডক", "সোয়েগার ডক", "swagger doc", "এপিআই স্ট্যাটাস", "api docs", "api status"
-        ]
-        if any(kw in cmd for kw in api_kws):
-            task_clean = cmd
-            for kw in ["ফাস্টএপিআই", "fastapi", "এপিআই"]:
-                task_clean = task_clean.replace(kw, "")
-            task_clean = task_clean.strip()
-            if not task_clean:
-                task_clean = cmd
-            return f"ACTION_API_GATEWAY_TASK|{task_clean}"
-
-        # ৯. ল্যাংগ্রাফ মাল্টি-এজেন্ট ব্রেন ও স্টেট মেশিন (Powered by LangGraph)
-        brain_kws = [
-            "ল্যাংগ্রাফ", "langgraph", "মাল্টি এজেন্ট", "মাল্টি-এজেন্ট", "এজেন্ট ব্রেন",
-            "ব্রেন স্ট্যাটাস", "ব্রেন চালাও", "ব্রেন মেমোরি", "ব্রেন হিস্ট্রি", "গ্রাফ রান করো"
-        ]
-        if any(kw in cmd for kw in brain_kws):
-            task_clean = cmd
-            for kw in ["ল্যাংগ্রাফ", "langgraph", "ব্রেন"]:
-                task_clean = task_clean.replace(kw, "")
-            task_clean = task_clean.strip()
-            if not task_clean:
-                task_clean = cmd
-            return f"ACTION_BRAIN_TASK|{task_clean}"
+        # ৯ঘ. লাইভ আবহাওয়া (Google সার্চে "দেখাও" দিয়ে যাওয়ার আগে সরাসরি আবহাওয়া উত্তর)
+        weather_kws = ("আবহাওয়া", "আবহাওয়া", "weather", "abohawa", "তাপমাত্রা", "বৃষ্টি হবে")
+        if (
+            any(wk in cmd for wk in weather_kws)
+            and not any(w in cmd for w in ["google", "গুগল", "youtube", "ইউটিউব"])
+        ):
+            from src.helpers.web_research_helper import WebResearchHelper
+            return WebResearchHelper.get_weather(command.strip())
 
         # ১০. সার্চ কমান্ড (গুগল ও ইউটিউব কুইক সার্চ)
         search_keywords = ["search", "সার্চ", "খুঁজো", "খুঁজুন", "দেখাও", "দেখবো", "খুঁজে দাও"]
@@ -287,7 +278,8 @@ class CommandProcessor:
             noise_words = [
                 "এ", "তে", "করে", "দিয়ে", "দাও", "করো", "নিয়ে", "ইন", "in", "open",
                 "koro", "search", "খুলো", "ওপেন", "চালু", "করুন", "লাগাও", "please",
-                "app", "অ্যাপ", "কে", "রে"
+                "app", "অ্যাপ", "কে", "রে", "chrome", "ক্রোম", "ক্রোমে", "browser",
+                "ব্রাউজার", "ব্রাউজারে", "নিয়ে যাও", "যাও"
             ]
             all_to_remove = sorted(
                 list(set(search_keywords + yt_keywords + gg_keywords + open_keywords + noise_words)),
@@ -469,6 +461,9 @@ class CommandProcessor:
         if not command or not command.strip():
             return False
 
+        if extract_explicit_file_path(command):
+            return True
+
         # Check with FastCommandRouter for natural variations (e.g. "I want to listen to Kamariya")
         try:
             from src.intelligence.fast_router import FastCommandRouter
@@ -486,17 +481,12 @@ class CommandProcessor:
             "time", "তারিখ", "date", "ছবি", "ক্যামেরা", "camera", "ব্রাউজার", "browse",
             "পিডিএফ", "pdf", "ডকুমেন্ট", "document", "প্লে", "play", "গান", "ভিডিও",
             "স্ক্রিনশট", "screenshot", "অটোমেশন", "automation", "হোয়াটসঅ্যাপ", "whatsapp",
-            "ক্যানভাস", "canvas", "ওপেনহ্যান্ডস", "openhands", "অডিট", "audit", "রিভিউ",
-            "review", "গিট", "git", "ট্রি", "tree", "টার্মিনাল", "terminal",
-            "রেপো", "repo", "ম্যাপ", "map", "এডিট", "edit", "এইডার", "aider", "রোলব্যাক", "rollback",
             "ডকলিং", "docling", "ওয়ার্ড", "docx", "পাওয়ারপয়েন্ট", "pptx", "এক্সেল", "xlsx", "চাংক", "chunk",
-            "এনএইটেন", "n8n", "ওয়ার্কফ্লো", "workflow", "ওয়েবহুক", "webhook", "নোশন", "notion",
-            "এপিআই", "api", "ফাস্টএপিআই", "fastapi", "সোয়েগার", "swagger",
-            "ল্যাংগ্রাফ", "langgraph", "মাল্টি-এজেন্ট", "ব্রেন", "brain", "গ্রাফ", "graph",
+            "ফাইল", "file", "আবহাওয়া", "আবহাওয়া", "weather", "abohawa", "তাপমাত্রা", "বৃষ্টি",
             "মেসেজ", "এসএমএস", "sms", "চালাও", "বাজাও", "শোনাও", "ছাড়ো", "শুনবো", "সং", "song", "মিউজিক", "music",
             "ল্যাপটপ", "laptop", "প্রাইস", "price", "কম্পেয়ার", "compare", "ফিচার", "features", "স্পেক", "specs",
             "স্যামসাং", "samsung", "এইচপি", "hp", "টাকা", "taka", "বাজেট", "budget", "cheapest", "পণ্য", "product",
-            "অ্যাসাইনমেন্ট", "assignment", "সলভ", "solve", "সমাধান", "website", "ওয়েবসাইট", "বানিয়ে", "রিসার্চ", "research", "রিপোর্ট", "report"
+            "অ্যাসাইনমেন্ট", "assignment", "সলভ", "solve", "সমাধান", "রিসার্চ", "research", "রিপোর্ট", "report"
         ]
 
         if any(kw in cmd for kw in keywords):

@@ -139,9 +139,28 @@ window.addEventListener('DOMContentLoaded', () => {
   // Initialize Canvas Orbital Visualizer
   initVisualizer();
 
-  // Initialize Pill Glider
+  // Initialize Pill Glider (and keep synced after webfonts load / resize)
   updatePillGlider(0);
   window.addEventListener('resize', () => updatePillGlider(STATE.currentTab));
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(() => updatePillGlider(STATE.currentTab));
+  }
+  const pillTrack = document.querySelector('.pill-track');
+  if (pillTrack && typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => updatePillGlider(STATE.currentTab)).observe(pillTrack);
+  }
+
+  // Initialize Responsive Button Glow & Floating Hover Popover System
+  initInteractiveHoverSystem();
+
+  // Escape closes active modal or popover cleanly
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      closeSettings();
+      closeTaskModal(null);
+      hidePopover();
+    }
+  });
 
   // Telemetry Poll Loop
   startTelemetryPoll();
@@ -197,18 +216,20 @@ async function toggleService() {
   }
 }
 
-function setServiceState(running) {
+function setServiceState(running, quiet = false) {
+  const changed = STATE.serviceRunning !== running;
   STATE.serviceRunning = running;
   const toggle = document.getElementById('svcToggle');
   if (toggle) {
     toggle.classList.toggle('active', running);
   }
+  if (!changed) return;
   if (running) {
     setStatus('online', 'ONLINE');
-    appendLog('INFO', 'ভয়েস সার্ভিস সক্রিয় করা হয়েছে');
+    if (!quiet) appendLog('INFO', 'ভয়েস সার্ভিস সক্রিয় করা হয়েছে');
   } else {
     setStatus('offline', 'OFFLINE');
-    appendLog('WARN', 'ভয়েস সার্ভিস সাময়িক স্থগিত');
+    if (!quiet) appendLog('WARN', 'ভয়েস সার্ভিস সাময়িক স্থগিত');
   }
 }
 
@@ -222,10 +243,54 @@ function toggleMute() {
   appendLog('INFO', `অডিও ফিডব্যাক: ${STATE.muted ? 'নিঃশব্দ (Muted)' : 'সক্রিয় (Unmuted)'}`);
 }
 
-function openSettings() {
+async function openSettings() {
   playUiTick();
-  appendLog('AGENT', 'Settings ইন্টারফেস অনুরোধ করা হয়েছে');
-  appendChat('SYSTEM', 'সেটিংস অপশন: মাইক্রোফোন, স্পিচ ভয়েস ও API কনফিগারেশন।', 'system');
+  const modal = document.getElementById('settingsModal');
+  if (!modal) return;
+  try {
+    const cfg = await safeApi('get_settings');
+    if (cfg) {
+      const provEl = document.getElementById('cfgProvider');
+      const langEl = document.getElementById('cfgLang');
+      const hintEl = document.getElementById('cfgKeyHint');
+      const keyEl = document.getElementById('cfgApiKey');
+      if (provEl) provEl.value = cfg.provider || 'auto';
+      if (langEl) langEl.value = cfg.language || 'bn-BD';
+      if (keyEl) keyEl.value = '';
+      if (hintEl) {
+        hintEl.textContent = cfg.has_api_key
+          ? `Current Key: ${cfg.api_key_masked} (active)`
+          : 'No Gemini API Key configured yet';
+      }
+    }
+  } catch (e) {
+    appendLog('WARN', 'Settings load fallback: ' + e);
+  }
+  modal.classList.remove('hidden');
+}
+
+function closeSettings() {
+  const modal = document.getElementById('settingsModal');
+  if (modal) modal.classList.add('hidden');
+}
+
+async function saveSettings() {
+  playUiTick(950);
+  const provider = document.getElementById('cfgProvider')?.value || 'auto';
+  const api_key = document.getElementById('cfgApiKey')?.value || '';
+  const language = document.getElementById('cfgLang')?.value || 'bn-BD';
+  try {
+    const res = await safeApi('save_settings', { provider, api_key, language });
+    if (res && res.status === 'ok') {
+      appendLog('SUCCESS', `সেটিংস সংরক্ষণ হয়েছে (Engine: ${provider}, Lang: ${language})`);
+      appendChat('SYSTEM', `সেটিংস আপডেট হয়েছে: Provider=${provider}, Language=${language}`, 'system');
+      closeSettings();
+    } else {
+      appendLog('ERROR', 'Settings save error: ' + (res?.message || 'unknown'));
+    }
+  } catch (e) {
+    appendLog('ERROR', 'Settings save failed: ' + e);
+  }
 }
 
 // ── Status Dot & Label Helper ───────────────────────────────────────
@@ -242,8 +307,8 @@ function setStatus(cls, label) {
 async function toggleVoice() {
   playUiTick(750);
   try {
-    await safeApi('toggle_voice');
-    STATE.voiceActive = !STATE.voiceActive;
+    const res = await safeApi('toggle_voice');
+    STATE.voiceActive = (res && res.is_listening !== undefined) ? Boolean(res.is_listening) : !STATE.voiceActive;
     const btn = document.getElementById('micBtn');
     if (btn) {
       btn.classList.toggle('active', STATE.voiceActive);
@@ -283,25 +348,176 @@ async function quickAction(prompt) {
   }
 }
 
+// ── Responsive Hover Popover & Dynamic Pointer Glow ─────────────────
+let popHideTimer = null;
+
+function showPopoverFor(el) {
+  const pop = document.getElementById('vmPopover');
+  if (!pop || !el) return;
+
+  const title = el.dataset.popTitle || '';
+  const desc = el.dataset.popDesc || '';
+  const hint = el.dataset.popHint || '';
+  if (!title && !desc) return;
+
+  if (popHideTimer) {
+    clearTimeout(popHideTimer);
+    popHideTimer = null;
+  }
+
+  const titleEl = document.getElementById('vmPopTitle');
+  const descEl = document.getElementById('vmPopDesc');
+  const hintEl = document.getElementById('vmPopHint');
+  if (titleEl) {
+    titleEl.textContent = title || 'VoiceMate Control';
+    titleEl.style.display = title ? 'flex' : 'none';
+  }
+  if (descEl) {
+    descEl.textContent = desc;
+    descEl.style.display = desc ? 'block' : 'none';
+  }
+  if (hintEl) {
+    hintEl.textContent = hint;
+    hintEl.style.display = hint ? 'inline-block' : 'none';
+  }
+
+  pop.classList.remove('hidden');
+  pop.setAttribute('aria-hidden', 'false');
+
+  // Measure then smartly clamp inside viewport
+  const rect = el.getBoundingClientRect();
+  const popW = pop.offsetWidth || 240;
+  const popH = pop.offsetHeight || 72;
+  const gap = 10;
+
+  let top = el.dataset.popPos === 'bottom'
+    ? rect.bottom + gap
+    : rect.top - popH - gap;
+
+  if (top < 10) {
+    top = rect.bottom + gap;
+  } else if (top + popH > window.innerHeight - 10) {
+    top = Math.max(10, rect.top - popH - gap);
+  }
+
+  let left = rect.left + (rect.width - popW) / 2;
+  left = Math.max(12, Math.min(left, window.innerWidth - popW - 12));
+
+  pop.style.top = `${Math.round(top)}px`;
+  pop.style.left = `${Math.round(left)}px`;
+
+  requestAnimationFrame(() => pop.classList.add('visible'));
+}
+
+function hidePopover() {
+  const pop = document.getElementById('vmPopover');
+  if (!pop) return;
+  pop.classList.remove('visible');
+  pop.setAttribute('aria-hidden', 'true');
+  if (popHideTimer) clearTimeout(popHideTimer);
+  popHideTimer = setTimeout(() => {
+    pop.classList.add('hidden');
+  }, 160);
+}
+
+function initInteractiveHoverSystem() {
+  const targets = document.querySelectorAll('[data-pop-title], [title], .glow-target');
+  targets.forEach((el) => {
+    // Upgrade legacy title attributes cleanly so native tooltip never overlaps
+    if (el.hasAttribute('title') && !el.dataset.popTitle) {
+      el.dataset.popTitle = el.getAttribute('title');
+      el.removeAttribute('title');
+    }
+
+    if (el.dataset.hoverBound) return;
+    el.dataset.hoverBound = '1';
+
+    el.addEventListener('pointermove', (e) => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        const mx = ((e.clientX - r.left) / r.width) * 100;
+        const my = ((e.clientY - r.top) / r.height) * 100;
+        el.style.setProperty('--mx', `${mx.toFixed(1)}%`);
+        el.style.setProperty('--my', `${my.toFixed(1)}%`);
+      }
+    });
+
+    el.addEventListener('mouseenter', () => {
+      if (el.dataset.popTitle || el.dataset.popDesc) showPopoverFor(el);
+    });
+    el.addEventListener('mouseleave', hidePopover);
+    el.addEventListener('focusin', () => {
+      if (el.dataset.popTitle || el.dataset.popDesc) showPopoverFor(el);
+    });
+    el.addEventListener('focusout', hidePopover);
+    el.addEventListener('click', hidePopover);
+  });
+}
+
+// ── Themed Toolkit Input Modal (replaces native window.prompt) ──────
+let pendingTaskResolver = null;
+
+function openTaskModal(title, promptLabel, hintText = '') {
+  return new Promise((resolve) => {
+    const modal = document.getElementById('taskModal');
+    const titleEl = document.getElementById('taskModalTitle');
+    const labelEl = document.getElementById('taskModalLabel');
+    const inputEl = document.getElementById('taskModalInput');
+    const hintEl = document.getElementById('taskModalHint');
+
+    if (!modal || !inputEl) {
+      resolve(window.prompt(promptLabel || 'টাস্ক লিখুন:', ''));
+      return;
+    }
+
+    pendingTaskResolver = resolve;
+    if (titleEl) titleEl.textContent = title || '⚡ Run AI Workflow';
+    if (labelEl) labelEl.textContent = promptLabel || 'কমান্ড বা তথ্য লিখুন:';
+    if (hintEl) hintEl.textContent = hintText || '';
+    inputEl.value = '';
+    modal.classList.remove('hidden');
+    setTimeout(() => inputEl.focus(), 40);
+  });
+}
+
+function submitTaskModal() {
+  playUiTick(920);
+  const inputEl = document.getElementById('taskModalInput');
+  const val = inputEl ? inputEl.value : '';
+  closeTaskModal(val);
+}
+
+function closeTaskModal(resultValue) {
+  const modal = document.getElementById('taskModal');
+  if (modal) modal.classList.add('hidden');
+  if (pendingTaskResolver) {
+    const resolve = pendingTaskResolver;
+    pendingTaskResolver = null;
+    resolve(resultValue);
+  }
+}
+
 // ── Toolkit Action Trigger ──────────────────────────────────────────
 const AGENT_BADGE_MAP = {
+  youtube_workflow: 'badge-browser',
+  google_workflow: 'badge-browser',
   browser_agent: 'badge-browser',
   web_automation: 'badge-browser',
   assignment_solver: 'badge-doc',
   docling_converter: 'badge-doc',
   doc_reader: 'badge-doc',
-  website_builder: 'badge-se',
-  ai_coder: 'badge-se',
-  developer_canvas: 'badge-se',
-  product_research: 'badge-enterprise',
-  n8n_workflow: 'badge-enterprise',
-  api_gateway: 'badge-enterprise',
-  langgraph_brain: 'badge-enterprise'
+  document_qa: 'badge-doc',
+  whatsapp_workflow: 'badge-msg',
+  telegram_workflow: 'badge-msg',
+  web_research: 'badge-research',
+  product_price: 'badge-research',
+  file_search: 'badge-research'
 };
 
-async function runToolkit(agentName, promptTitle) {
+async function runToolkit(agentName, promptTitle, hintText = '') {
   playUiTick(650);
-  const param = window.prompt(promptTitle || 'টাস্ক লিখুন:', '');
+  hidePopover();
+  const param = await openTaskModal('⚡ VoiceMate Workflow Launch', promptTitle || 'টাস্ক লিখুন:', hintText);
   if (param === null) return;
 
   const badgeId = AGENT_BADGE_MAP[agentName];
@@ -311,7 +527,7 @@ async function runToolkit(agentName, promptTitle) {
     badgeEl.textContent = 'ACTIVE';
   }
 
-  appendLog('AGENT', `টুলকিট সক্রিয়: [${agentName}] — "${param}"`);
+  appendLog('AGENT', `টুলকিট সক্রিয়: [${agentName}] — "${param || 'auto-launch'}"`);
   switchTab(0); // View agent feedback in Tab 0
 
   try {
@@ -365,6 +581,10 @@ window.onAgentStateChange = function(state) {
 
   updateOrbState(st);
 
+  STATE.voiceActive = (st === 'listening');
+  const micBtn = document.getElementById('micBtn');
+  if (micBtn) micBtn.classList.toggle('active', STATE.voiceActive);
+
   if (state.message) {
     appendChat('VoiceMate AI', state.message, 'agent');
   }
@@ -388,7 +608,12 @@ window.updateTelemetry = function(data) {
   }
 
   if (data.is_running !== undefined) {
-    setServiceState(data.is_running);
+    setServiceState(data.is_running, true);
+  }
+  if (data.is_listening !== undefined) {
+    STATE.voiceActive = Boolean(data.is_listening);
+    const micBtn = document.getElementById('micBtn');
+    if (micBtn) micBtn.classList.toggle('active', STATE.voiceActive);
   }
 };
 
@@ -511,13 +736,25 @@ function toggleAutoScroll() {
 
 // ── pywebview API Safe Call ──────────────────────────────────────────
 async function safeApi(method, ...args) {
-  if (!window.pywebview || !window.pywebview.api) {
-    if (method === 'get_telemetry') {
-      return { battery: 92, charging: false, engine: '⚡ Gemini 3.8 Flash', is_running: false };
-    }
-    return { status: 'mock' };
+  let api = window.pywebview && window.pywebview.api;
+  if (!api) {
+    await new Promise((resolve, reject) => {
+      const onReady = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        window.removeEventListener('pywebviewready', onReady);
+        reject(new Error('VoiceMate backend is not connected. Launch the desktop app to run commands.'));
+      }, 3000);
+      window.addEventListener('pywebviewready', onReady, { once: true });
+    });
+    api = window.pywebview && window.pywebview.api;
   }
-  return await window.pywebview.api[method](...args);
+  if (!api || typeof api[method] !== 'function') {
+    throw new Error(`VoiceMate backend does not provide "${method}".`);
+  }
+  return await api[method](...args);
 }
 
 // ═════════════════════════════════════════════════════════════════════

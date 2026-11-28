@@ -15,18 +15,25 @@ class DocumentTaskRunner:
     @classmethod
     def resolve_document_path(cls, query_or_path: str) -> Optional[Path]:
         """
-        Attempts to resolve document by exact path, relative path,
-        or scanning documents/ and Downloads folders for matching filenames.
+        Attempts to resolve document by explicit path inside text, relative path,
+        or scanning documents/, Downloads, and PC authorized folders.
         """
-        raw_path = query_or_path.strip().strip('"').strip("'")
+        from src.document_intelligence.file_search import extract_explicit_file_path
+
+        extracted = extract_explicit_file_path(query_or_path)
+        raw_path = (extracted or query_or_path).strip().strip('"').strip("'")
         p = Path(raw_path)
         if p.exists() and p.is_file():
             return p
 
-        # Check in DOCS_DIR
-        in_docs = DOCS_DIR / raw_path
-        if in_docs.exists() and in_docs.is_file():
+        # Check in DOCS_DIR by exact basename
+        in_docs = DOCS_DIR / p.name if p.name else DOCS_DIR / raw_path
+        if raw_path and in_docs.exists() and in_docs.is_file():
             return in_docs
+
+        # If user explicitly supplied a full drive path that does not exist anywhere, fail honestly
+        if extracted and Path(extracted).is_absolute():
+            return None
 
         # Search in DOCS_DIR by partial match
         if DOCS_DIR.exists():
@@ -40,6 +47,18 @@ class DocumentTaskRunner:
             for f in downloads.glob("*.*"):
                 if raw_path.lower() in f.name.lower() and f.suffix in [".pdf", ".docx", ".txt", ".md"]:
                     return f
+
+        # Search via FileSearchEngine across Desktop, Downloads, Documents, OneDrive, DOCS_DIR
+        try:
+            from src.document_intelligence.file_search import FileSearchEngine
+            eng = FileSearchEngine()
+            if DOCS_DIR.exists() and DOCS_DIR not in eng.authorized_roots:
+                eng.authorized_roots.append(DOCS_DIR)
+            matches = eng.search(raw_path, search_content=False, max_results=3)
+            if matches:
+                return matches[0].path
+        except Exception:
+            pass
 
         # Fallback to the latest modified file in DOCS_DIR if any exists
         if DOCS_DIR.exists():

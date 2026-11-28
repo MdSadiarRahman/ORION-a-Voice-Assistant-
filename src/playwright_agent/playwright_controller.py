@@ -158,17 +158,39 @@ class PlaywrightController:
                     if task is None:
                         break
                     try:
-                        task["result"] = cls._play_youtube_on_page(
-                            page,
-                            task["query"],
-                            settings["timeout_ms"],
-                        )
+                        mode = task.get("mode", "play")
+                        if mode == "search":
+                            task["result"] = cls._search_youtube_on_page(
+                                page,
+                                task["query"],
+                                clear_first=task.get("clear_first", True),
+                                submit=task.get("submit", True),
+                                limit=task.get("limit", 6),
+                                timeout_ms=settings["timeout_ms"],
+                            )
+                        elif mode == "clear_search":
+                            task["result"] = cls._clear_youtube_search_on_page(
+                                page, settings["timeout_ms"]
+                            )
+                        elif mode == "play_url":
+                            task["result"] = cls._play_youtube_url_on_page(
+                                page,
+                                task["url"],
+                                task.get("title", ""),
+                                settings["timeout_ms"],
+                            )
+                        else:
+                            task["result"] = cls._play_youtube_on_page(
+                                page,
+                                task["query"],
+                                settings["timeout_ms"],
+                            )
                     except Exception as exc:
                         task["result"] = {
                             "success": False,
-                            "action": "play_youtube",
-                            "message": f"YouTube-এ গান চালানো যায়নি: {exc}",
-                            "url": page.url,
+                            "action": task.get("mode", "play_youtube"),
+                            "message": f"YouTube কাজটি সম্পন্ন করা যায়নি: {exc}",
+                            "url": getattr(page, "url", ""),
                         }
                     finally:
                         task["ready"].set()
@@ -197,6 +219,135 @@ class PlaywrightController:
             task["ready"].set()
 
     @classmethod
+    def search_youtube_and_list(
+        cls,
+        query: str,
+        clear_first: bool = True,
+        submit: bool = True,
+        limit: int = 6,
+    ) -> dict[str, Any]:
+        """Searches via YouTube's live search box on the persistent Playwright page and returns titles."""
+        return cls._enqueue_music_worker_task({
+            "mode": "search",
+            "query": query,
+            "clear_first": clear_first,
+            "submit": submit,
+            "limit": limit,
+        })
+
+    @classmethod
+    def clear_youtube_search_bar(cls) -> dict[str, Any]:
+        """Clears YouTube's search bar on the persistent Playwright page."""
+        return cls._enqueue_music_worker_task({"mode": "clear_search"})
+
+    @classmethod
+    def play_selected_youtube_url(cls, watch_url: str, title: str = "") -> dict[str, Any]:
+        """Plays an exact chosen video URL on the persistent Playwright page and verifies playback."""
+        return cls._enqueue_music_worker_task({
+            "mode": "play_url",
+            "url": watch_url,
+            "title": title,
+        })
+
+    @classmethod
+    def _enqueue_music_worker_task(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        task = {**payload, "ready": threading.Event()}
+        with cls._music_lock:
+            if cls._music_worker is None or not cls._music_worker.is_alive():
+                cls._music_queue = queue.Queue()
+                cls._music_queue.put(task)
+                cls._music_worker = threading.Thread(
+                    target=cls._run_music_worker,
+                    name="youtube-music-player",
+                    daemon=True,
+                )
+                if not cls._music_atexit_registered:
+                    atexit.register(cls.close_music_player)
+                    cls._music_atexit_registered = True
+                cls._music_worker.start()
+            else:
+                cls._music_queue.put(task)
+
+        timeout = get_playwright_settings()["timeout_ms"] / 1000 + 15
+        if not task["ready"].wait(timeout):
+            return {
+                "success": False,
+                "action": payload.get("mode", "youtube"),
+                "message": "YouTube কাজটি সম্পন্ন করতে বেশি সময় লাগছে।",
+            }
+        return task["result"]
+
+    @classmethod
+    def _clear_youtube_search_on_page(cls, page: Any, timeout_ms: int) -> dict[str, Any]:
+        if "youtube.com" not in (getattr(page, "url", "") or "").lower():
+            page.goto("https://www.youtube.com", wait_until="domcontentloaded", timeout=timeout_ms)
+        search_box = page.locator('input[name="search_query"], input#search').first
+        search_box.wait_for(state="visible", timeout=timeout_ms)
+        search_box.click(timeout=5000)
+        search_box.fill("", timeout=5000)
+        return {
+            "success": True,
+            "action": "clear_search",
+            "message": "ইউটিউব সার্চ বার মুছে ফেলা হয়েছে।",
+        }
+
+    @classmethod
+    def _search_youtube_on_page(
+        cls,
+        page: Any,
+        query: str,
+        clear_first: bool = True,
+        submit: bool = True,
+        limit: int = 6,
+        timeout_ms: int = 15000,
+    ) -> dict[str, Any]:
+        if "youtube.com" not in (getattr(page, "url", "") or "").lower():
+            page.goto("https://www.youtube.com", wait_until="domcontentloaded", timeout=timeout_ms)
+        search_box = page.locator('input[name="search_query"], input#search').first
+        search_box.wait_for(state="visible", timeout=timeout_ms)
+        search_box.click(timeout=5000)
+        if clear_first:
+            search_box.fill("", timeout=5000)
+        search_box.fill(query, timeout=5000)
+        if submit:
+            search_box.press("Enter", timeout=5000)
+            results_loc = page.locator("ytd-video-renderer a#video-title")
+            results_loc.first.wait_for(state="visible", timeout=timeout_ms)
+            items = results_loc.evaluate_all(
+                """(els, lim) => els.slice(0, lim).map((el, i) => ({
+                    index: String(i + 1),
+                    title: (el.innerText || el.getAttribute('title') || '').trim(),
+                    url: el.href || ('https://www.youtube.com' + (el.getAttribute('href') || '')),
+                    video_id: ((el.href || el.getAttribute('href') || '').match(/v=([a-zA-Z0-9_-]{11})/) || [])[1] || '',
+                    channel: '',
+                    duration: ''
+                })).filter(item => item.title && item.url)""",
+                limit,
+            )
+            return {
+                "success": True,
+                "action": "search_youtube",
+                "query": query,
+                "results": items or SearchHelper.search_youtube_videos(query, limit=limit),
+                "message": f"ইউটিউবে '{query}' সার্চ করা হয়েছে।",
+            }
+        return {
+            "success": True,
+            "action": "search_bar_type",
+            "query": query,
+            "results": [],
+            "message": f"ইউটিউবের সার্চ বারে '{query}' লেখা হয়েছে।",
+        }
+
+    @classmethod
+    def _play_youtube_url_on_page(
+        cls, page: Any, watch_url: str, title: str, timeout_ms: int
+    ) -> dict[str, Any]:
+        """Navigates to an exact YouTube video watch URL and verifies unmuted playback."""
+        page.goto(watch_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        return cls._verify_active_video_playback(page, title or watch_url, timeout_ms)
+
+    @classmethod
     def _play_youtube_on_page(cls, page: Any, query: str, timeout_ms: int) -> dict[str, Any]:
         watch_url, title = SearchHelper.resolve_youtube_watch_url(query)
         if "watch?v=" not in watch_url:
@@ -216,6 +367,13 @@ class PlaywrightController:
             title = first_result.inner_text().strip() or title
 
         page.goto(watch_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        return cls._verify_active_video_playback(page, title, timeout_ms)
+
+    @classmethod
+    def _verify_active_video_playback(
+        cls, page: Any, title: str, timeout_ms: int
+    ) -> dict[str, Any]:
+        """Shared video start + audio verification helper for YouTube watch pages."""
         video = page.locator("video").first
         video.wait_for(state="attached", timeout=timeout_ms)
         if not video.evaluate("(element) => !element.paused && !element.ended"):

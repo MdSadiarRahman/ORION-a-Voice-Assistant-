@@ -30,6 +30,55 @@ DEFAULT_EXCLUDED_DIRS: Set[str] = {
     "msocache", "intel", "amd", "nvidia"
 }
 
+PATH_SUPPORTED_EXTENSIONS: Set[str] = SUPPORTED_EXTENSIONS | {".epub", ".xps", ".html"}
+
+
+def extract_explicit_file_path(
+    text: str,
+    extensions: Optional[Set[str]] = None,
+) -> Optional[str]:
+    """
+    Extracts an explicit local file path (quoted, Windows drive-anchored, or existing relative)
+    from a natural language command or chat message.
+    """
+    if not text or not text.strip():
+        return None
+
+    exts = {e.lower().lstrip(".") for e in (extensions or PATH_SUPPORTED_EXTENSIONS)}
+    ext_group = "|".join(sorted((re.escape(e) for e in exts), key=len, reverse=True))
+
+    # 1. Quoted path with any extension match
+    for quote in ('"', "'"):
+        pattern = rf"{quote}([^{quote}\r\n]+?\.({ext_group})){quote}"
+        m = re.search(pattern, text, flags=re.IGNORECASE)
+        if m:
+            candidate = m.group(1).strip()
+            if candidate:
+                return candidate
+
+    # 2. Unquoted Windows drive-letter path (supports spaces inside folder/file names)
+    win_pattern = rf"([A-Za-z]:[\\/][^\"\'\r\n]*?\.({ext_group}))(?=[\s\"\',;।!?)]|$)"
+    m = re.search(win_pattern, text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).strip().rstrip(".,;।!?")
+
+    # 3. Unquoted relative path containing directory separator (e.g., documents/sample.pdf)
+    rel_pattern = rf"(?:^|[\s\"\'])([^\s\"\'\r\n]*[\\/][^\"\'\r\n]*?\.({ext_group}))(?=[\s\"\',;।!?)]|$)"
+    m = re.search(rel_pattern, text, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).strip().rstrip(".,;।!?")
+
+    # 4. Exact bare path/filename if the file exists directly as written
+    bare = text.strip().strip("\"'`")
+    if re.search(rf"\.({ext_group})$", bare, flags=re.IGNORECASE):
+        try:
+            if Path(bare).is_file():
+                return bare
+        except OSError:
+            pass
+
+    return None
+
 
 @dataclass
 class FileSearchResult:

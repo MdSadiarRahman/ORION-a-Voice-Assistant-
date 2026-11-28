@@ -139,13 +139,20 @@
   <!-- Right: Badges + Controls -->
   <div class="hud-right">
     <!-- Engine badge -->
-    <div class="engine-badge" id="engineBadge">
+    <div class="engine-badge" id="engineBadge"
+         data-pop-title="Active AI Engine"
+         data-pop-desc="বর্তমানে যে লোকাল Ollama বা Gemini Cloud মডেল কমান্ড প্রসেস করছে।"
+         data-pop-hint="Settings থেকে পরিবর্তনযোগ্য"
+         data-pop-pos="bottom">
       <span id="engineIcon">⚡</span>
       <span id="engineName" class="font-mono">Detecting...</span>
     </div>
 
     <!-- Battery pill -->
-    <div class="battery-pill" id="batteryPill">
+    <div class="battery-pill" id="batteryPill"
+         data-pop-title="System Power Telemetry"
+         data-pop-desc="ল্যাপটপের লাইভ ব্যাটারি চার্জ ও পাওয়ার স্ট্যাটাস।"
+         data-pop-pos="bottom">
       <span class="bat-icon" id="batIcon">🔋</span>
       <span class="bat-pct font-mono" id="batPct">--%</span>
       <span class="bat-charge" id="batCharge" style="display:none">⚡</span>
@@ -154,18 +161,33 @@
     <!-- Voice service neon toggle -->
     <div class="neon-toggle-wrap">
       <span class="toggle-label font-mono">SVC</span>
-      <button class="neon-toggle" id="svcToggle" onclick="toggleService()" title="Voice Service চালু/বন্ধ">
+      <button class="neon-toggle glow-target" id="svcToggle" onclick="toggleService()"
+              data-pop-title="Voice Service Switch"
+              data-pop-desc="VoiceMate ব্যাকগ্রাউন্ড লিসেনিং ও অটোমেশন সার্ভিস চালু বা বিরতি দিন।"
+              data-pop-hint="Click to Toggle"
+              data-pop-pos="bottom"
+              aria-label="Voice Service চালু বা বন্ধ">
         <span class="neon-thumb" id="svcThumb"></span>
       </button>
     </div>
 
     <!-- Mute toggle -->
-    <button class="hud-icon-btn" id="muteBtn" onclick="toggleMute()" title="UI Sound Mute/Unmute">
+    <button class="hud-icon-btn glow-target" id="muteBtn" onclick="toggleMute()"
+            data-pop-title="UI Audio Feedback"
+            data-pop-desc="বাটন ক্লিক ও সিস্টেম সাউন্ড এফেক্ট Mute বা Unmute করুন।"
+            data-pop-hint="Sound Toggle"
+            data-pop-pos="bottom"
+            aria-label="UI Sound Mute/Unmute">
       <span id="muteIcon">🔊</span>
     </button>
 
     <!-- Settings -->
-    <button class="hud-icon-btn" onclick="openSettings()" title="Settings">
+    <button class="hud-icon-btn glow-target" id="settingsBtn" onclick="openSettings()"
+            data-pop-title="Neural Core Settings"
+            data-pop-desc="LLM Provider (Auto/Ollama/Gemini), API Key ও ভয়েস ভাষা কনফিগার করুন।"
+            data-pop-hint="Preferences"
+            data-pop-pos="bottom"
+            aria-label="Settings">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
         <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
       </svg>
@@ -180,15 +202,27 @@
   <div class="pill-track">
     <!-- Sliding active indicator -->
     <div class="pill-glider" id="pillGlider"></div>
-    <button class="pill-btn active" id="pill-0" role="tab" aria-selected="true"  onclick="switchTab(0)">
+    <button class="pill-btn glow-target active" id="pill-0" role="tab" aria-selected="true" onclick="switchTab(0)"
+            data-pop-title="ভয়েস ও চ্যাট হাব"
+            data-pop-desc="ভয়েস/টেক্সট কমান্ড, লাইভ অডিও ভিজ্যুয়ালাইজার ও কুইক ওয়ার্কফ্লো বাটন।"
+            data-pop-hint="Tab 1 · Command Hub"
+            data-pop-pos="bottom">
       <span class="pill-icon">🎙️</span>
       <span class="pill-label font-bengali">ভয়েস ও চ্যাট হাব</span>
     </button>
-    <button class="pill-btn" id="pill-1" role="tab" aria-selected="false" onclick="switchTab(1)">
+    <button class="pill-btn glow-target" id="pill-1" role="tab" aria-selected="false" onclick="switchTab(1)"
+            data-pop-title="এআই এজেন্ট টুলকিট"
+            data-pop-desc="YouTube, Google, WhatsApp, Telegram, ডকুমেন্ট ও প্রাইস সার্চ টুলবক্স।"
+            data-pop-hint="Tab 2 · Workflows"
+            data-pop-pos="bottom">
       <span class="pill-icon">🤖</span>
       <span class="pill-label font-bengali">এআই এজেন্ট টুলকিট</span>
     </button>
-    <button class="pill-btn" id="pill-2" role="tab" aria-selected="false" onclick="switchTab(2)">
+    <button class="pill-btn glow-target" id="pill-2" role="tab" aria-selected="false" onclick="switchTab(2)"
+            data-pop-title="কার্যকলাপ ও লগ"
+            data-pop-desc="রিয়েল-টাইম এজেন্ট টেলিমেট্রি, সিস্টেম লগ ফিল্টার ও কনসোল মনিটর।"
+            data-pop-hint="Tab 3 · Telemetry"
+            data-pop-pos="bottom">
       <span class="pill-icon">📋</span>
       <span class="pill-label font-bengali">কার্যকলাপ ও লগ</span>
     </button>
@@ -216,12 +250,47 @@
     </div>
 
     <!-- One-Click Quick Action Chips -->
-    <div class="chip-row">
-      <button class="chip font-bengali" onclick="quickAction('Solve Assignment')">📝 Solve Assignment</button>
-      <button class="chip font-bengali" onclick="quickAction('Compare Prices')">🏷️ Compare Prices</button>
-      <button class="chip font-bengali" onclick="quickAction('Build Website')">🌐 Build Website</button>
-      <button class="chip font-bengali" onclick="quickAction('Play Music')">🎵 Play Music</button>
-      <button class="chip font-bengali" onclick="quickAction('Battery Status')">🔋 Battery Status</button>
+    <div class="chip-row" id="chipRow">
+      <button class="chip glow-target font-bengali" onclick="quickAction('YouTube Workflow')"
+              data-pop-title="YouTube Chrome Workflow"
+              data-pop-desc="ক্রোমে ইউটিউব খুলে সার্চ বারে লেখা, মোছা ও টাইটেল অনুযায়ী ভিডিও প্লে করুন।"
+              data-pop-hint="বলুন: 'youtube এর search bar এ ... লেখো'">🎬 YouTube Flow</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Google Search')"
+              data-pop-title="Google Chrome Workflow"
+              data-pop-desc="ক্রোমে গুগল সার্চ বারে লেখা, মোছা ও রেজাল্ট নম্বর/টাইটেল ধরে সাইট খুলুন।"
+              data-pop-hint="বলুন: 'গুগলের সার্চ বারে ... লেখো'">🌐 Google Flow</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('WhatsApp')"
+              data-pop-title="WhatsApp Workflow"
+              data-pop-desc="কন্টাক্ট সার্চ, ডিসঅ্যাম্বিগুয়েশন ও কনফার্মেশন প্রিভিউসহ মেসেজ পাঠান।"
+              data-pop-hint="বলুন: 'হোয়াটসঅ্যাপে ... কে মেসেজ পাঠাও'">💬 WhatsApp</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Telegram')"
+              data-pop-title="Telegram Workflow"
+              data-pop-desc="টেলিগ্রাম সার্চ বার, @username ডিপ-লিংক ও নিরাপদ মেসেজ পাঠান।"
+              data-pop-hint="বলুন: 'টেলিগ্রামে @username খোলো'">✈️ Telegram</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Solve Assignment')"
+              data-pop-title="Assignment Solver"
+              data-pop-desc="প্রশ্নপত্র বা PDF বিশ্লেষণ করে ধাপে ধাপে DOCX সমাধান তৈরি করে।"
+              data-pop-hint="DOCX Auto Builder">📝 Solve Assignment</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Web Research')"
+              data-pop-title="Web Research AI"
+              data-pop-desc="ওয়েব থেকে লাইভ তথ্য ও সারসংক্ষেপ খুঁজে বাংলায় উত্তর দেয়।"
+              data-pop-hint="Live Search">🔍 Web Research</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Weather')"
+              data-pop-title="Live Weather Forecast"
+              data-pop-desc="বাংলাদেশের ৬৪ জেলা ও বিশ্ব শহরের লাইভ আবহাওয়া আপডেট।"
+              data-pop-hint="Open-Meteo Live">🌤️ Weather</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Play Music')"
+              data-pop-title="Play Music"
+              data-pop-desc="ইউটিউবে সরাসরি গান খুঁজে প্লে করে।"
+              data-pop-hint="Music Player">🎵 Play Music</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Find Files')"
+              data-pop-title="Local File Search"
+              data-pop-desc="কম্পিউটারের ডকুমেন্ট, পিডিএফ ও ফাইল দ্রুত খুঁজে বের করে।"
+              data-pop-hint="PC Search">📁 Find Files</button>
+      <button class="chip glow-target font-bengali" onclick="quickAction('Battery Status')"
+              data-pop-title="Battery Health & Charge"
+              data-pop-desc="ল্যাপটপের বর্তমান চার্জ ও চার্জিং অবস্থা জানায়।"
+              data-pop-hint="Hardware Telemetry">🔋 Battery Status</button>
     </div>
 
     <!-- Chat Stream -->
@@ -239,7 +308,10 @@
 
     <!-- Input Dock -->
     <div class="input-dock">
-      <button class="mic-btn" id="micBtn" onclick="toggleVoice()" title="ভয়েস ইনপুট">
+      <button class="mic-btn glow-target" id="micBtn" onclick="toggleVoice()"
+              data-pop-title="ভয়েস ইনপুট (Mic)"
+              data-pop-desc="বাংলা বা ইংরেজিতে ভয়েস কমান্ড দিতে ক্লিক করুন।"
+              data-pop-hint="Click to Listen">
         <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
           <path d="M12 1a4 4 0 0 1 4 4v7a4 4 0 0 1-8 0V5a4 4 0 0 1 4-4zm0 2a2 2 0 0 0-2 2v7a2 2 0 0 0 4 0V5a2 2 0 0 0-2-2zm7 8h-1.07A6.01 6.01 0 0 1 12 18a6.01 6.01 0 0 1-5.93-7H5a7 7 0 0 0 6 6.92V21H9v2h6v-2h-2v-2.08A7 7 0 0 0 19 11z"/>
         </svg>
@@ -255,7 +327,10 @@
         />
         <div class="input-glow" aria-hidden="true"></div>
       </div>
-      <button class="send-btn" onclick="sendCommand()" title="পাঠান">
+      <button class="send-btn glow-target" id="sendBtn" onclick="sendCommand()"
+              data-pop-title="কমান্ড পাঠান"
+              data-pop-desc="টাইপ করা কমান্ড বা ফাইলের পাথ সরাসরি VoiceMate এজেন্টে পাঠান।"
+              data-pop-hint="Enter ↵">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
           <line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>
         </svg>
@@ -269,21 +344,34 @@
   <section class="tab-panel" id="tab-1" role="tabpanel">
     <div class="toolkit-grid">
 
-      <!-- Quadrant 1: Browser Automation (Browser-Use / Playwright) -->
+      <!-- Quadrant 1: Chrome Browser & YouTube / Google Workflows -->
       <div class="mission-card" data-accent="cyan">
         <div class="mc-glow" aria-hidden="true"></div>
         <div class="mc-header">
           <div class="mc-icon-wrap cyan-icon">🌐</div>
           <div class="mc-info">
-            <div class="mc-title font-heading">Browser Automation</div>
-            <div class="mc-desc font-bengali">Browser-Use 1.0 &amp; Playwright অটোনোমাস ওয়েব নেভিগেশন</div>
+            <div class="mc-title font-heading">Browser &amp; Chrome Workflows</div>
+            <div class="mc-desc font-bengali">YouTube, Google Search Bar, Playwright ও Browser-Use নেভিগেশন</div>
           </div>
           <span class="mc-badge ready font-mono" id="badge-browser">READY</span>
         </div>
         <div class="mc-actions">
-          <button class="mc-btn font-bengali" onclick="runToolkit('browser_agent','ব্রাউজারে গিয়ে এজেন্ট কি কাজ করবে লিখুন:')">🤖 Browser Agent (Browser-Use)</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('web_automation','Playwright অটোমেশন কমান্ড লিখুন:')">⚙️ Web Automation (Playwright)</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('web_automation','স্ক্রিনশট URL লিখুন:')">📸 Web Screenshot &amp; Scrape</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('youtube_workflow','YouTube সার্চ বারে কী লিখবেন (খালি রাখলে YouTube খুলবে):','উদাহরণ: coke studio bangla')"
+                  data-pop-title="Interactive YouTube Flow"
+                  data-pop-desc="Chrome ইউটিউবে যান, সার্চ বারে লিখুন/মুছুন ও টাইটেল বা নম্বর দেখে ভিডিও প্লে করুন।"
+                  data-pop-hint="YouTube Chrome">🎬 YouTube Search Bar Workflow</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('google_workflow','Google সার্চ বারে কী খুঁজবেন (খালি রাখলে Google খুলবে):','উদাহরণ: python fastapi tutorial')"
+                  data-pop-title="Interactive Google Search"
+                  data-pop-desc="Google সার্চ বারে কোয়েরি লিখুন, রেজাল্ট লিস্ট দেখুন ও নম্বর/টাইটেল ধরে সাইট খুলুন।"
+                  data-pop-hint="Google Chrome">🔍 Google Search Bar Workflow</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('browser_agent','ব্রাউজারে গিয়ে এজেন্ট কি কাজ করবে লিখুন:','উদাহরণ: আজকের টেক নিউজ দেখাও')"
+                  data-pop-title="Browser-Use Agent"
+                  data-pop-desc="জটিল মাল্টি-স্টেপ ওয়েব টাস্ক স্বয়ংক্রিয়ভাবে ব্রাউজারে সম্পন্ন করে।"
+                  data-pop-hint="Autonomous">🤖 Browser Agent (Browser-Use)</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('web_automation','Playwright অটোমেশন কমান্ড বা স্ক্রিনশট URL লিখুন:','উদাহরণ: ওয়েব স্ক্রিনশট নাও https://github.com')"
+                  data-pop-title="Playwright Automation"
+                  data-pop-desc="ডিটারমিনিস্টিক ওয়েব স্ক্রিনশট, মিডিয়া প্লেব্যাক ও পারসিস্টেন্ট সেশন।"
+                  data-pop-hint="Playwright">⚙️ Web Automation / Screenshot</button>
         </div>
       </div>
 
@@ -299,46 +387,72 @@
           <span class="mc-badge ready font-mono" id="badge-doc">READY</span>
         </div>
         <div class="mc-actions">
-          <button class="mc-btn font-bengali" onclick="runToolkit('assignment_solver','অ্যাসাইনমেন্ট বিষয় বা PDF পাথ লিখুন:')">📝 Assignment Solver (DOCX Builder)</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('docling_converter','Docling কনভার্ট ফাইল পাথ লিখুন:')">🔄 Docling Multimodal Converter</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('doc_reader','পড়ার জন্য ডকুমেন্ট পাথ লিখুন:')">📖 PyMuPDF Document Reader</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('assignment_solver','অ্যাসাইনমেন্ট বিষয় বা PDF পাথ লিখুন:','উদাহরণ: D:\\Assignments\\OS.pdf')"
+                  data-pop-title="Assignment Solver"
+                  data-pop-desc="প্রশ্ন পড়ে কাঠামোবদ্ধ সমাধান ও প্রিন্ট-রেডি DOCX ডকুমেন্ট বানায়।"
+                  data-pop-hint="Auto DOCX">📝 Assignment Solver (DOCX Builder)</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('document_qa','ফাইলের পাথ ও প্রশ্ন লিখুন:','উদাহরণ: D:\\notes.pdf থেকে সারাংশ দাও')"
+                  data-pop-title="Document Q&A"
+                  data-pop-desc="PDF বা Word ফাইলের সরাসরি পাথ দিলে সেখান থেকে প্রশ্নের উত্তর দেয়।"
+                  data-pop-hint="Path Q&A">❓ Document Q&amp;A (Path / File)</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('docling_converter','Docling কনভার্ট ফাইল পাথ লিখুন:','উদাহরণ: report.docx')"
+                  data-pop-title="Docling Multimodal"
+                  data-pop-desc="Word, Excel, PPTX ও PDF Markdown/Semantic Chunk-এ রূপান্তর করে।"
+                  data-pop-hint="RAG Chunker">🔄 Docling Multimodal Converter</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('doc_reader','পড়ার জন্য PDF/DOCX পাথ লিখুন:','উদাহরণ: D:\\syllabus.pdf')"
+                  data-pop-title="PyMuPDF Fast Reader"
+                  data-pop-desc="দ্রুতগতিতে PDF টেক্সট, টেবিল ও সারাংশ বের করে শোনায়।"
+                  data-pop-hint="Fast PDF">📖 PyMuPDF Document Reader</button>
         </div>
       </div>
 
-      <!-- Quadrant 3: Software Engineering (Website Builder, Aider, OpenHands) -->
+      <!-- Quadrant 3: WhatsApp & Telegram Messaging Workflows -->
       <div class="mission-card" data-accent="emerald">
         <div class="mc-glow" aria-hidden="true"></div>
         <div class="mc-header">
-          <div class="mc-icon-wrap emerald-icon">💻</div>
+          <div class="mc-icon-wrap emerald-icon">💬</div>
           <div class="mc-info">
-            <div class="mc-title font-heading">Software Engineering</div>
-            <div class="mc-desc font-bengali">Website Builder, Aider এআই কোডার ও OpenHands ক্যানভাস</div>
+            <div class="mc-title font-heading">Messaging Workflows</div>
+            <div class="mc-desc font-bengali">WhatsApp ও Telegram — কন্টাক্ট সার্চ, ডিসঅ্যাম্বিগুয়েশন ও সেফ মেসেজিং</div>
           </div>
-          <span class="mc-badge ready font-mono" id="badge-se">READY</span>
+          <span class="mc-badge ready font-mono" id="badge-msg">READY</span>
         </div>
         <div class="mc-actions">
-          <button class="mc-btn font-bengali" onclick="runToolkit('website_builder','কী ধরনের ওয়েবসাইট তৈরি করতে চান লিখুন:')">🌍 Website Builder (Live Server)</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('ai_coder','কোডিং টাস্ক বা অডিট কমান্ড লিখুন:')">🤖 AI Coder (Aider Refactor)</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('developer_canvas','ক্যানভাস বা টার্মিনাল কমান্ড লিখুন:')">🎨 Developer Canvas (OpenHands)</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('whatsapp_workflow','প্রাপকের নাম ও মেসেজ লিখুন (খালি রাখলে WhatsApp খুলবে):','উদাহরণ: আব্বুকে মেসেজ পাঠাও আমি আসছি')"
+                  data-pop-title="WhatsApp Interactive Flow"
+                  data-pop-desc="একাধিক কন্টাক্ট বাছাই, খসড়া প্রিভিউ/এডিট ও কনফার্মেশনসহ মেসেজ পাঠান।"
+                  data-pop-hint="Safe Send Gate">💚 WhatsApp Workflow (Compose &amp; Search)</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('telegram_workflow','প্রাপক, @username বা সার্চ কোয়েরি লিখুন:','উদাহরণ: @python_bd খোলো')"
+                  data-pop-title="Telegram Deep-Link Flow"
+                  data-pop-desc="@username ডিপ-লিংক, ইন-চ্যাট সার্চ ও গাইডেড মেসেজ কম্পোজ করুন।"
+                  data-pop-hint="tg:// Resolve">✈️ Telegram Workflow (@user &amp; Search)</button>
         </div>
       </div>
 
-      <!-- Quadrant 4: Enterprise & API (Product Comparator, n8n, FastAPI Gateway) -->
+      <!-- Quadrant 4: Web Research, Product Price & File Explorer -->
       <div class="mission-card" data-accent="amber">
         <div class="mc-glow" aria-hidden="true"></div>
         <div class="mc-header">
-          <div class="mc-icon-wrap amber-icon">⚡</div>
+          <div class="mc-icon-wrap amber-icon">🔍</div>
           <div class="mc-info">
-            <div class="mc-title font-heading">Enterprise &amp; API</div>
-            <div class="mc-desc font-bengali">Product Comparator, n8n ওয়ার্কফ্লো ও FastAPI গেটওয়ে</div>
+            <div class="mc-title font-heading">Research, Price &amp; Files</div>
+            <div class="mc-desc font-bengali">অনলাইন রিসার্চ, লাইভ আবহাওয়া, প্রোডাক্ট প্রাইস ও লোকাল ফাইল সার্চ</div>
           </div>
-          <span class="mc-badge ready font-mono" id="badge-enterprise">READY</span>
+          <span class="mc-badge ready font-mono" id="badge-research">READY</span>
         </div>
         <div class="mc-actions">
-          <button class="mc-btn font-bengali" onclick="runToolkit('product_research','কোন প্রোডাক্টের দাম যাচাই করতে চান লিখুন:')">🔍 Product Comparator (দারাজ/স্টারটেক)</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('n8n_workflow','n8n ওয়ার্কফ্লো টাস্ক লিখুন:')">🔗 n8n Workflow Automation</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('api_gateway','FastAPI কমান্ড লিখুন:')">🔌 FastAPI Gateway &amp; Swagger</button>
-          <button class="mc-btn font-bengali" onclick="runToolkit('langgraph_brain','LangGraph ব্রেইন কমান্ড লিখুন:')">🧠 LangGraph Brain Orchestrator</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('web_research','কী বিষয়ে ওয়েব রিসার্চ বা প্রশ্ন করতে চান লিখুন:','উদাহরণ: সিলেটের আজকের আবহাওয়া কেমন?')"
+                  data-pop-title="Web Research & Weather"
+                  data-pop-desc="লাইভ ওয়েব সার্চ ও বাংলাদেশের সব জেলার আবহাওয়া তথ্য বের করে।"
+                  data-pop-hint="Live Intelligence">🔍 Web Research &amp; Weather</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('product_price','কোন পণ্যের দাম খুঁজতে চান লিখুন:','উদাহরণ: HP 15s Laptop')"
+                  data-pop-title="BD Live Price Compare"
+                  data-pop-desc="Star Tech, UCC, Ryans ও Global Brand থেকে লাইভ দাম তুলনা করে।"
+                  data-pop-hint="Live Scraper">💰 Product Price Compare</button>
+          <button class="mc-btn glow-target font-bengali" onclick="runToolkit('file_search','কোন ফাইল বা PDF খুঁজতে চান লিখুন:','উদাহরণ: Resume')"
+                  data-pop-title="Local File Finder"
+                  data-pop-desc="Desktop, Downloads ও Documents-এ আপনার ফাইল দ্রুত খুঁজে দেয়।"
+                  data-pop-hint="Instant Index">📁 Local PC File Search</button>
         </div>
       </div>
 
@@ -360,8 +474,14 @@
           <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
           <input class="tele-search font-mono" id="teleSearch" type="text" placeholder="Filter logs..." oninput="filterLogs()" />
         </div>
-        <button class="tele-ctrl-btn on font-mono" id="autoScrollBtn" onclick="toggleAutoScroll()">⬇ Auto-Scroll</button>
-        <button class="tele-ctrl-btn danger font-mono" onclick="clearLogs()">🗑 Clear</button>
+        <button class="tele-ctrl-btn glow-target on font-mono" id="autoScrollBtn" onclick="toggleAutoScroll()"
+                data-pop-title="Auto-Scroll"
+                data-pop-desc="নতুন লগ আসার সাথে সাথে কনসোল স্বয়ংক্রিয়ভাবে নিচে স্ক্রল করবে।"
+                data-pop-hint="Log Stream">⬇ Auto-Scroll</button>
+        <button class="tele-ctrl-btn glow-target danger font-mono" onclick="clearLogs()"
+                data-pop-title="Clear Telemetry Logs"
+                data-pop-desc="কনসোলের সব পুরোনো লগ মুছে পরিষ্কার করে।"
+                data-pop-hint="Reset View">🗑 Clear</button>
       </div>
     </div>
 
@@ -372,6 +492,77 @@
   </section>
 
 </main>
+
+<!-- ═══════════════════════════════════════════════════════════
+     TOOLKIT INPUT MODAL (Replaces Native window.prompt)
+═══════════════════════════════════════════════════════════ -->
+<div id="taskModal" class="modal-backdrop hidden" onclick="if(event.target===this)closeTaskModal(null)">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 class="modal-title font-heading" id="taskModalTitle">⚡ Run AI Workflow</h3>
+      <button class="modal-close" onclick="closeTaskModal(null)">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label font-bengali" id="taskModalLabel" for="taskModalInput">টাস্ক লিখুন:</label>
+        <input id="taskModalInput" type="text" class="form-control font-bengali" placeholder="এখানে লিখুন..."
+               onkeydown="if(event.key==='Enter')submitTaskModal()" />
+        <small id="taskModalHint" class="form-hint font-bengali"></small>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="tele-ctrl-btn glow-target font-mono" onclick="closeTaskModal(null)">Cancel</button>
+      <button class="modal-save-btn glow-target font-mono" onclick="submitTaskModal()">Run Workflow ↵</button>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     FLOATING GLASSMORPHIC HOVER POPOVER
+═══════════════════════════════════════════════════════════ -->
+<div id="vmPopover" class="vm-popover hidden" role="tooltip" aria-hidden="true">
+  <div class="vm-pop-title" id="vmPopTitle"></div>
+  <div class="vm-pop-desc" id="vmPopDesc"></div>
+  <div class="vm-pop-hint" id="vmPopHint"></div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════════
+     SETTINGS MODAL (Glassmorphic Neural Config)
+═══════════════════════════════════════════════════════════ -->
+<div id="settingsModal" class="modal-backdrop hidden" onclick="if(event.target===this)closeSettings()">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 class="modal-title font-heading">⚙ Neural Core Settings</h3>
+      <button class="modal-close" onclick="closeSettings()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label font-mono">LLM ENGINE MODE</label>
+        <select id="cfgProvider" class="form-control font-mono">
+          <option value="auto">Auto Hybrid (Local Ollama + Gemini Cloud)</option>
+          <option value="gemini">Gemini Cloud API</option>
+          <option value="ollama">Local Ollama Only</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label font-mono">GEMINI API KEY</label>
+        <input id="cfgApiKey" type="password" class="form-control font-mono" placeholder="Leave blank to keep current key..." />
+        <small id="cfgKeyHint" class="form-hint font-mono"></small>
+      </div>
+      <div class="form-group">
+        <label class="form-label font-mono">SPEECH RECOGNITION LANGUAGE</label>
+        <select id="cfgLang" class="form-control font-bengali">
+          <option value="bn-BD">বাংলা (Bangladesh - bn-BD)</option>
+          <option value="en-US">English (United States - en-US)</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button class="tele-ctrl-btn font-mono" onclick="closeSettings()">Cancel</button>
+      <button class="modal-save-btn font-mono" onclick="saveSettings()">Save &amp; Apply</button>
+    </div>
+  </div>
+</div>
 
 <script src="app.js"></script>
 </body>

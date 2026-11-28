@@ -25,7 +25,16 @@ class ContextManager:
         self.last_products: List[Any] = []
         self.last_product_search: Optional[str] = None
         self.selected_product: Optional[Any] = None
+        self.last_youtube_query: str = ""
+        self.last_youtube_results: List[Dict[str, str]] = []
         self.last_interaction_time: float = time.time()
+
+    def set_youtube_results(self, query: str, results: List[Dict[str, str]]):
+        """Stores recent YouTube search query and video title candidates."""
+        self.active_app = "youtube"
+        self.last_youtube_query = query
+        self.last_youtube_results = list(results or [])
+        self.last_interaction_time = time.time()
 
     def set_product_context(self, query: str, products: List[Any], selected: Optional[Any] = None):
         """Updates conversational product search context with recent items."""

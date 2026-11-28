@@ -21,17 +21,17 @@ from src.helpers.search_helper import SearchHelper
 from src.helpers.desktop_automation_helper import DesktopAutomationHelper
 from src.helpers.camera_helper import CameraHelper
 from src.helpers.vision_helper import VisionHelper
-# ProductController is loaded lazily to avoid ImportError if deleted
-ProductController = None
-def _get_product_controller():
-    global ProductController
-    if ProductController is None:
-        try:
-            from src.product_agent.product_controller import ProductController as _PC
-            ProductController = _PC
-        except ImportError:
-            ProductController = None
-    return ProductController
+from src.helpers.interactive_workflows import FeatureWorkflowHub
+from src.helpers.youtube_workflow import YouTubeWorkflowManager
+
+
+def _search_live_product_prices(query: str) -> Dict[str, Any]:
+    """Searches live Bangladesh retailer prices via ProductPriceSearch."""
+    from src.product_agent.product_price_search import ProductPriceSearch
+    from src.intelligence.requested_feature_router import RequestedFeatureRouter
+
+    clean_q = RequestedFeatureRouter._extract_product_query(query) or query.strip()
+    return ProductPriceSearch.search(clean_q)
 
 
 class HybridDecisionEngine:
@@ -41,12 +41,14 @@ class HybridDecisionEngine:
     """
     def __init__(self, ollama_host: str = "http://localhost:11434", ollama_model: str = "qwen3:4b", provider: Optional[str] = None):
         import os
-        self.provider = (provider or os.getenv("VOICEMATE_LLM_PROVIDER", "ollama")).strip().lower()
+        self.provider = (provider or os.getenv("VOICEMATE_LLM_PROVIDER", "auto")).strip().lower()
         self.gemini = GeminiClient()
         self.ollama = OllamaClient(host=ollama_host, model=ollama_model)
         self.context = ContextManager()
         self.intent_router = IntentRouter()
         self.tool_registry = ToolRegistry()
+        self.youtube_workflow = YouTubeWorkflowManager()
+        self.workflow_hub = FeatureWorkflowHub(youtube_workflow=self.youtube_workflow)
         print(f"[LLM] Configured provider={self.provider}, ollama_model={ollama_model}, ollama_host={ollama_host}")
 
     def process_query(self, user_text: str) -> Tuple[IntentResult, str]:
@@ -62,7 +64,11 @@ class HybridDecisionEngine:
         # STEP 0: Zero-Cost Python Rules (IntentRouter + ToolRegistry)
         # -------------------------------------------------------------
         routed = self.intent_router.route(raw_text)
-        if routed.confidence >= 0.85 and self.tool_registry.has_tool(routed.intent):
+        if (
+            routed.confidence >= 0.85
+            and routed.intent != "OPEN_APPLICATION"
+            and self.tool_registry.has_tool(routed.intent)
+        ):
             tool_res = self.tool_registry.execute(routed.intent, **routed.parameters)
             if tool_res.get("ok"):
                 reply = tool_res.get("reply", "")
@@ -77,34 +83,103 @@ class HybridDecisionEngine:
                 return intent_res, reply
 
         # -------------------------------------------------------------
+        # STEP 0b: Systematic Interactive Workflows (YouTube, Google, WhatsApp, Telegram)
+        # -------------------------------------------------------------
+        active_ch = self.workflow_hub.get_active_channel()
+        yt_active = (self.context.active_app == "youtube") or self.youtube_workflow.is_active
+        yt_parsed = YouTubeWorkflowManager.parse_command(
+            raw_text,
+            is_active=yt_active,
+            has_results=bool(self.youtube_workflow.state.last_results),
+        )
+        wf_res = None
+        if yt_parsed and (
+            yt_parsed["action"] in {
+                "search_bar_type", "focus_search_bar", "clear_search",
+                "replace_search", "play_by_selection", "list_results", "exit_youtube",
+            }
+            or (
+                yt_parsed["action"] == "player_control"
+                and yt_parsed.get("control") in {"fullscreen", "theater", "captions", "seek_forward", "seek_backward"}
+            )
+        ):
+            self.context.clear_awaiting_slot()
+            wf_res = self.workflow_hub.execute_command(raw_text, allow_stateless=True)
+        elif not yt_parsed:
+            # Handle Google, WhatsApp, and Telegram systematic workflows cleanly
+            allow_stateless = FeatureWorkflowHub.detect_stateless_workflow(raw_text) in {"google", "whatsapp", "telegram"}
+            if active_ch in {"google", "whatsapp", "telegram"} or allow_stateless:
+                wf_res = self.workflow_hub.execute_command(raw_text, allow_stateless=allow_stateless)
+
+        if wf_res and wf_res.get("handled"):
+            self.context.clear_awaiting_slot()
+            reply = wf_res.get("reply", "")
+            ch = wf_res.get("channel") or self.workflow_hub.get_active_channel()
+            if ch == "youtube" and wf_res.get("results"):
+                self.context.set_youtube_results(wf_res.get("query", ""), wf_res["results"])
+            elif ch:
+                self.context.set_active_app(ch)
+            else:
+                self.context.active_app = None
+            intent_res = IntentResult(
+                intent=Intent.SUBSYSTEM_TASK,
+                action=f"{ch or 'workflow'}_{wf_res.get('action', 'step')}",
+                confidence=0.98,
+                parameters=wf_res,
+                raw_query=raw_text,
+                source=f"{ch or 'workflow'}_workflow",
+            )
+            self.context.record_turn("user", raw_text)
+            self.context.record_turn("assistant", reply)
+            return intent_res, reply
+
+        # -------------------------------------------------------------
         # STEP 1: Context Follow-Up Resolution (Slot Filling & Confirmation)
         # -------------------------------------------------------------
         followup_data = self.context.resolve_followup(raw_text)
         intent_res: Optional[IntentResult] = None
 
         # -------------------------------------------------------------
-        # STEP 1b: Autonomous Multi-Step Task Planner Check
-        # Detects complex goals (Assignment solving, Website creation, Deep Research)
+        # STEP 1b: Autonomous Workflow Check (Assignment Solving & Deep Research)
         # -------------------------------------------------------------
         lower_q = raw_text.lower()
-        is_autonomous_goal = (
-            (any(w in lower_q for w in ["assignment", "অ্যাসাইনমেন্ট"]) and any(w in lower_q for w in ["সলভ", "solve", "সমাধান", "docx", "pdf", "করো"])) or
-            (any(w in lower_q for w in ["website", "ওয়েবসাইট"]) and any(w in lower_q for w in ["বানিয়ে", "তৈরি", "build", "create", "make", "দাও", "করো"])) or
-            (any(w in lower_q for w in ["রিসার্চ রিপোর্ট", "গবেষণামূলক রিপোর্ট", "deep research", "research report"]))
+        is_assignment_goal = (
+            any(w in lower_q for w in ["assignment", "অ্যাসাইনমেন্ট"])
+            and any(w in lower_q for w in ["সলভ", "solve", "সমাধান", "docx", "pdf", "করো"])
         )
-        if is_autonomous_goal and not followup_data:
-            from src.agent_brain.task_planner import TaskPlanner
-            plan = TaskPlanner.create_plan(raw_text)
-            executed_plan = TaskPlanner.execute_plan(plan)
+        is_research_goal = any(
+            w in lower_q for w in ["রিসার্চ রিপোর্ট", "গবেষণামূলক রিপোর্ট", "deep research", "research report"]
+        )
+        if is_assignment_goal and not followup_data:
+            from src.assignment_agent.assignment_controller import AssignmentController
+            res = AssignmentController.execute_assignment_workflow(raw_text)
             intent_res = IntentResult(
                 intent=Intent.SUBSYSTEM_TASK,
-                action="autonomous_plan",
+                action="assignment_workflow",
                 confidence=0.99,
-                parameters={"plan": executed_plan.to_dict()},
+                parameters={"assignment_result": res},
                 raw_query=raw_text,
-                source="task_planner"
+                source="assignment_agent",
             )
-            response_msg = executed_plan.final_summary
+            response_msg = res.get("voice_summary") or "অ্যাসাইনমেন্ট সমাধান সম্পন্ন হয়েছে।"
+            self.context.record_turn("user", raw_text)
+            self.context.record_turn("assistant", response_msg)
+            return intent_res, response_msg
+
+        if is_research_goal and not followup_data:
+            from src.helpers.web_research_helper import WebResearchHelper
+            res = WebResearchHelper.conduct_academic_research(raw_text)
+            ans = WebResearchHelper.search_and_answer(raw_text)
+            summary = res.get("voice_summary", "")
+            response_msg = f"{summary}\n{ans}".strip() if ans else summary
+            intent_res = IntentResult(
+                intent=Intent.SUBSYSTEM_TASK,
+                action="deep_research",
+                confidence=0.98,
+                parameters={"research_result": res},
+                raw_query=raw_text,
+                source="web_research",
+            )
             self.context.record_turn("user", raw_text)
             self.context.record_turn("assistant", response_msg)
             return intent_res, response_msg
@@ -134,61 +209,67 @@ class HybridDecisionEngine:
             intent_res = FastCommandRouter.match(raw_text)
 
         # -------------------------------------------------------------
-        # STEP 3a: Cloud AI Mode via Google Gemini API (only when provider == "gemini")
+        # STEP 3: Hybrid LLM Routing (Auto: Local Ollama <-> Cloud Gemini)
         # -------------------------------------------------------------
-        if not intent_res and self.provider == "gemini":
-            if not self.gemini.is_available():
-                print("[LLM ERROR] Provider 'gemini' selected, but GEMINI_API_KEY or google-generativeai is unavailable.")
+        def _parse_llm_output(llm_output: Optional[Dict[str, Any]], source_name: str, conf: float) -> Optional[IntentResult]:
+            if not llm_output or not isinstance(llm_output, dict):
+                return None
+            intent_str = llm_output.get("intent", "unknown")
+            action_str = llm_output.get("action", "none")
+            parameters = llm_output.get("parameters") or {}
+            if not isinstance(parameters, dict):
+                parameters = {}
+            ai_reply = llm_output.get("reply") or parameters.get("reply") or ""
+
+            try:
+                intent_enum = Intent(intent_str)
+            except Exception:
+                intent_enum = Intent.UNKNOWN
+
+            res = IntentResult(
+                intent=intent_enum,
+                action=action_str,
+                confidence=conf,
+                parameters=parameters,
+                raw_query=raw_text,
+                source=source_name,
+            )
+            if ai_reply:
+                res.parameters["ai_reply"] = ai_reply
+            return res
+
+        if not intent_res:
+            # Determine order: "gemini" prefers Gemini; "ollama" tries Ollama first; "auto" picks available local/cloud
+            try_ollama_first = self.provider == "ollama" or (self.provider == "auto" and self.ollama.is_available())
+            if try_ollama_first:
+                if self.ollama.is_available():
+                    intent_res = _parse_llm_output(
+                        self.ollama.analyze_query(raw_text, self.context.history),
+                        "ollama_qwen",
+                        0.88,
+                    )
+                if not intent_res and self.gemini.is_available():
+                    intent_res = _parse_llm_output(
+                        self.gemini.analyze_query(raw_text, self.context.history),
+                        "gemini_cloud",
+                        0.96,
+                    )
             else:
-                gemini_output = self.gemini.analyze_query(raw_text, self.context.history)
-            if gemini_output:
-                intent_str = gemini_output.get("intent", "unknown")
-                action_str = gemini_output.get("action", "none")
-                parameters = gemini_output.get("parameters", {})
-                ai_reply = gemini_output.get("reply", "")
-
-                try:
-                    intent_enum = Intent(intent_str)
-                except Exception:
-                    intent_enum = Intent.UNKNOWN
-
-                intent_res = IntentResult(
-                    intent=intent_enum,
-                    action=action_str,
-                    confidence=0.96,
-                    parameters=parameters,
-                    raw_query=raw_text,
-                    source="gemini_cloud"
-                )
-                if ai_reply:
-                    intent_res.parameters["ai_reply"] = ai_reply
-
-        # -------------------------------------------------------------
-        # STEP 3b: Local AI Mode via Ollama Qwen3:4b (Offline Local Brain)
-        # -------------------------------------------------------------
-        if not intent_res and self.ollama.is_available():
-            ollama_output = self.ollama.analyze_query(raw_text, self.context.history)
-            if ollama_output:
-                intent_str = ollama_output.get("intent", "unknown")
-                action_str = ollama_output.get("action", "none")
-                parameters = ollama_output.get("parameters", {})
-                ai_reply = ollama_output.get("reply", "")
-
-                try:
-                    intent_enum = Intent(intent_str)
-                except Exception:
-                    intent_enum = Intent.UNKNOWN
-
-                intent_res = IntentResult(
-                    intent=intent_enum,
-                    action=action_str,
-                    confidence=0.88,
-                    parameters=parameters,
-                    raw_query=raw_text,
-                    source="ollama_qwen"
-                )
-                if ai_reply:
-                    intent_res.parameters["ai_reply"] = ai_reply
+                # Prefer Gemini Cloud ("gemini" or "auto" when Ollama has no pulled models)
+                if self.gemini.is_available():
+                    intent_res = _parse_llm_output(
+                        self.gemini.analyze_query(raw_text, self.context.history),
+                        "gemini_cloud",
+                        0.96,
+                    )
+                elif self.provider == "gemini":
+                    print("[LLM ERROR] Provider 'gemini' selected, but GEMINI_API_KEY is unavailable.")
+                if not intent_res and self.ollama.is_available():
+                    intent_res = _parse_llm_output(
+                        self.ollama.analyze_query(raw_text, self.context.history),
+                        "ollama_qwen",
+                        0.88,
+                    )
 
         # -------------------------------------------------------------
         # STEP 4: Smart Semantic Fallback (Works even when Ollama is Offline)
@@ -242,7 +323,15 @@ class HybridDecisionEngine:
         if intent == Intent.PLAY_MUSIC:
             song = params.get("song_name") or "bangla top song"
             success, title, msg, watch_url = MediaController.play_youtube(song)
-            verified, verify_msg = ActionVerifier.verify_youtube_playback(watch_url, title)
+            if not success:
+                return msg or "ইউটিউবে গানটি চালু করা যায়নি।"
+            verified, verify_msg = ActionVerifier.verify_youtube_playback(
+                watch_url,
+                title,
+                playback_verified=True,
+            )
+            if not verified:
+                return verify_msg
             self.context.set_media_state(title, is_playing=verified)
             return verify_msg
 
@@ -289,6 +378,7 @@ class HybridDecisionEngine:
                 SearchHelper.open_website("https://www.youtube.com")
                 self.context.set_active_app("youtube")
                 self.context.set_awaiting_slot("youtube_query")
+                self.youtube_workflow.state.active = True
                 return "ইউটিউব ওপেন করা হয়েছে। আপনি কি দেখতে বা শুনতে চান?"
 
             res_msg = AppHelper.open_app(app)
@@ -322,97 +412,56 @@ class HybridDecisionEngine:
             self.context.set_active_app("youtube")
             return f"ইউটিউবে {query} সার্চ করা হচ্ছে"
 
-        # 8b. PRODUCT SEARCH & PRICE RESEARCH
-        if intent in [Intent.PRODUCT_SEARCH, Intent.PRICE_CHECK]:
-            query = params.get("query", "")
-            budget = params.get("budget")
-            res = _get_product_controller()
-            if res is None:
-                return "দুঃখিত, প্রোডাক্ট সার্চ এজেন্ট বর্তমানে উপলব্ধ নেই।"
-            _PC = res
-            res = _PC.search_and_research(query=query, budget=budget)
-            if res.get("products"):
-                self.context.set_product_context(query, res["products"], res.get("cheapest"))
-            return res.get("voice_summary", "প্রোডাক্ট খোঁজা সম্পন্ন হয়েছে।")
+        # 8b. PRODUCT SEARCH, PRICE CHECK & COMPARE PRODUCTS
+        if intent in [Intent.PRODUCT_SEARCH, Intent.PRICE_CHECK, Intent.COMPARE_PRODUCTS]:
+            query = params.get("query") or self.context.last_product_search or ""
+            res = _search_live_product_prices(query)
+            prices = res.get("prices", [])
+            if prices:
+                self.context.set_product_context(query, prices, prices[0])
+            return res.get("message", "দুঃখিত, কোনো প্রোডাক্টের দামের তথ্য খুঁজে পাওয়া যায়নি।")
 
         # 8c. CHEAPEST PRODUCT QUERY
         if intent == Intent.CHEAPEST_PRODUCT:
-            _PC = _get_product_controller()
-            if _PC is None:
-                return "দুঃখিত, প্রোডাক্ট সার্চ এজেন্ট বর্তমানে উপলব্ধ নেই।"
             products = params.get("products") or self.context.last_products
+            query = params.get("query") or self.context.last_product_search or "laptop"
             if not products:
-                query = params.get("query", "products")
-                products = _PC.search_products(query)
+                res = _search_live_product_prices(query)
+                products = res.get("prices", [])
                 if products:
-                    self.context.set_product_context(query, products)
+                    self.context.set_product_context(query, products, products[0])
 
             if products:
-                cheapest = _PC.get_cheapest_product(products)
-                if cheapest:
-                    self.context.selected_product = cheapest
-                    return (
-                        f"সবচেয়ে কম দামি হলো {cheapest.seller}-এ {cheapest.name}, "
-                        f"যার দাম {cheapest.format_price_display()}। "
-                        f"স্ট্যাটাস: {cheapest.availability}।"
-                    )
+                cheapest = min(products, key=lambda p: getattr(p, "price_bdt", float("inf")))
+                self.context.selected_product = cheapest
+                return (
+                    f"সবচেয়ে কম দামি হলো {cheapest.retailer}-এ {cheapest.name}, "
+                    f"যার দাম {cheapest.price_text}। লিংক: {cheapest.url}"
+                )
             return "দুঃখিত, কোনো প্রোডাক্টের দামের তথ্য খুঁজে পাওয়া যায়নি।"
 
         # 8d. PRODUCT SPECIFICATIONS & FEATURES
         if intent == Intent.PRODUCT_SPECS:
-            _PC = _get_product_controller()
-            if _PC is None:
-                return "দুঃখিত, প্রোডাক্ট সার্চ এজেন্ট বর্তমানে উপলব্ধ নেই।"
             product = params.get("product") or self.context.selected_product
             if not product and self.context.last_products:
                 product = self.context.last_products[0]
-
-            if not product:
-                query = params.get("query", "")
-                if query:
-                    prods = _PC.search_products(query)
-                    if prods:
-                        product = prods[0]
-                        self.context.set_product_context(query, prods, product)
-
+            if not product and params.get("query"):
+                res = _search_live_product_prices(params["query"])
+                prods = res.get("prices", [])
+                if prods:
+                    product = prods[0]
+                    self.context.set_product_context(params["query"], prods, product)
             if product:
-                details = _PC.extract_product_details(product)
-                return (
-                    f"{details['name']}-এর স্পেসিফিকেশন ও ফিচার:\n"
-                    f"{details['specs_text']}। "
-                    f"বর্তমান দাম: {details['formatted_price']} ({details['seller']})।"
-                )
-            return "দুঃখিত, কোনো প্রোডাক্টের স্পেসিফিকেশন পাওয়া যায়নি।"
-
-        # 8e. COMPARE PRODUCTS
-        if intent == Intent.COMPARE_PRODUCTS:
-            _PC = _get_product_controller()
-            if _PC is None:
-                return "দুঃখিত, প্রোডাক্ট সার্চ এজেন্ট বর্তমানে উপলব্ধ নেই।"
-            products = params.get("products") or self.context.last_products
-            query = params.get("query") or self.context.last_product_search or "products"
-            if not products:
-                products = _PC.search_products(query)
-                if products:
-                    self.context.set_product_context(query, products)
-
-            if products:
-                comp = _PC.compare_product_prices(products, query=query)
-                return comp.summary_bn
-            return "তুলনা করার মতো পর্যাপ্ত প্রোডাক্ট পাওয়া যায়নি।"
+                return f"{product.name} ({product.retailer}) — দাম: {product.price_text}। বিস্তারিত দেখুন: {product.url}"
+            return "দুঃখিত, কোনো প্রোডাক্টের তথ্য পাওয়া যায়নি।"
 
         # 8f. OPEN PRODUCT WEBPAGE
         if intent == Intent.OPEN_PRODUCT_PAGE:
-            _PC = _get_product_controller()
-            if _PC is None:
-                return "দুঃখিত, প্রোডাক্ট সার্চ এজেন্ট বর্তমানে উপলব্ধ নেই।"
             product = params.get("product") or self.context.selected_product
             if not product and self.context.last_products:
                 product = self.context.last_products[0]
-
-            if product:
-                success, msg = _PC.open_product_page(product)
-                return msg
+            if product and getattr(product, "url", ""):
+                return SearchHelper.open_website(product.url)
             return "ওপেন করার জন্য কোনো প্রোডাক্ট নির্বাচন করা নেই।"
 
         # 9. SEARCH WEB / GOOGLE
@@ -453,23 +502,13 @@ class HybridDecisionEngine:
         if intent == Intent.CANCEL_ACTION:
             return "কমান্ডটি বাতিল করা হয়েছে।"
 
-        # 14. SUBSYSTEM TASKS (Delegated to external engines)
+        # 14. SUBSYSTEM TASKS (Delegated to Document Intelligence engines)
         if intent == Intent.SUBSYSTEM_TASK:
             query = params.get("query", "")
             if action == "docling":
                 return f"ACTION_DOCLING_TASK|{query}"
             elif action == "document":
                 return f"ACTION_DOCUMENT_TASK|{query}"
-            elif action == "coder":
-                return f"ACTION_CODER_TASK|{query}"
-            elif action == "canvas":
-                return f"ACTION_CANVAS_TASK|{query}"
-            elif action == "n8n":
-                return f"ACTION_N8N_TASK|{query}"
-            elif action == "api_gateway":
-                return f"ACTION_API_GATEWAY_TASK|{query}"
-            elif action == "brain":
-                return f"ACTION_BRAIN_TASK|{query}"
 
         # 15. GENERAL CONVERSATION OR AI REPLY
         if "ai_reply" in params and params["ai_reply"]:
@@ -502,7 +541,7 @@ class HybridDecisionEngine:
                 intent=Intent.UNKNOWN,
                 action="capability_reply",
                 confidence=0.95,
-                parameters={"ai_reply": "আমি ইউটিউবে গান চালানো, পণ্যের বাজারদর তুলনা, অ্যাসাইনমেন্ট সমাধান, সম্পূর্ণ ওয়েবসাইট তৈরি, অ্যাপ চালু ও ইন্টারনেটে গবেষণা করতে পারি। আপনি আমাকে যেকোনো স্বাভাবিক ভাষায় নির্দেশ দিতে পারেন।"},
+                parameters={"ai_reply": "আমি ইউটিউবে গান চালানো, অ্যাসাইনমেন্ট সমাধান, ডকুমেন্ট ও PDF পড়া, পিসির ফাইল খুঁজে দেওয়া, আবহাওয়া জানানো, অ্যাপ চালু ও ইন্টারনেট রিসার্চ করতে পারি। আপনি আমাকে যেকোনো স্বাভাবিক ভাষায় নির্দেশ দিতে পারেন।"},
                 raw_query=text,
                 source="semantic_fallback"
             )

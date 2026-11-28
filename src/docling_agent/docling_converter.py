@@ -25,8 +25,11 @@ class DoclingConverter:
 
     @classmethod
     def resolve_file_path(cls, filename_or_path: str) -> Optional[Path]:
-        """Resolves path against absolute path, DOCS_DIR, or current directory."""
-        raw = Path(filename_or_path.strip().strip("'\"`"))
+        """Resolves path from natural language query, absolute path, DOCS_DIR, or current directory."""
+        from src.document_intelligence.file_search import extract_explicit_file_path
+
+        extracted = extract_explicit_file_path(filename_or_path)
+        raw = Path((extracted or filename_or_path).strip().strip("'\"`"))
         if raw.is_absolute() and raw.exists():
             return raw
 

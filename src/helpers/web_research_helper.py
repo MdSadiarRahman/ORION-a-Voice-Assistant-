@@ -7,6 +7,7 @@ to give spoken/text answers directly without blindly opening browser tabs.
 import html as html_lib
 import json
 import re
+import unicodedata
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
@@ -34,52 +35,147 @@ _WMO_WEATHER_BN = {
     99: "তীব্র বজ্রসহ শিলাবৃষ্টি",
 }
 
-_BD_CITY_COORDS = {
-    "dhaka": ("ঢাকা", 23.8103, 90.4125),
-    "ঢাকা": ("ঢাকা", 23.8103, 90.4125),
-    "chittagong": ("চট্টগ্রাম", 22.3569, 91.7832),
-    "chattogram": ("চট্টগ্রাম", 22.3569, 91.7832),
-    "চট্টগ্রাম": ("চট্টগ্রাম", 22.3569, 91.7832),
-    "sylhet": ("সিলেট", 24.8949, 91.8687),
-    "সিলেট": ("সিলেট", 24.8949, 91.8687),
-    "rajshahi": ("রাজশাহী", 24.3745, 88.6042),
-    "রাজশাহী": ("রাজশাহী", 24.3745, 88.6042),
-    "khulna": ("খুলনা", 22.8456, 89.5403),
-    "খুলনা": ("খুলনা", 22.8456, 89.5403),
-    "barishal": ("বরিশাল", 22.7010, 90.3535),
-    "barisal": ("বরিশাল", 22.7010, 90.3535),
-    "বরিশাল": ("বরিশাল", 22.7010, 90.3535),
-    "rangpur": ("রংপুর", 25.7439, 89.2752),
-    "রংপুর": ("রংপুর", 25.7439, 89.2752),
-    "mymensingh": ("ময়মনসিংহ", 24.7471, 90.4203),
-    "ময়মনসিংহ": ("ময়মনসিংহ", 24.7471, 90.4203),
-    "saidpur": ("সৈয়দপুর", 25.7777, 88.8917),
-    "সৈয়দপুর": ("সৈয়দপুর", 25.7777, 88.8917),
-}
+# All 64 districts of Bangladesh + major stations: (canonical_bn, lat, lon, extra_aliases)
+_BD_LOCATIONS: List[tuple[str, float, float, tuple[str, ...]]] = [
+    # Dhaka Division (13)
+    ("ঢাকা", 23.8103, 90.4125, ("dhaka",)),
+    ("গাজীপুর", 23.9999, 90.4203, ("gazipur",)),
+    ("নারায়ণগঞ্জ", 23.6238, 90.5000, ("narayanganj", "নারায়ণগঞ্জ")),
+    ("মানিকগঞ্জ", 23.8644, 90.0047, ("manikganj",)),
+    ("মুন্সিগঞ্জ", 23.5422, 90.5305, ("munshiganj", "মুন্সীগঞ্জ")),
+    ("নরসিংদী", 23.9322, 90.7151, ("narsingdi",)),
+    ("ফরিদপুর", 23.6071, 89.8429, ("faridpur",)),
+    ("গোপালগঞ্জ", 23.0051, 89.8266, ("gopalganj",)),
+    ("মাদারীপুর", 23.1641, 90.1897, ("madaripur",)),
+    ("রাজবাড়ী", 23.7574, 89.6445, ("rajbari", "রাজবাড়ী")),
+    ("শরীয়তপুর", 23.2423, 90.4348, ("shariatpur", "শরীয়তপুর")),
+    ("কিশোরগঞ্জ", 24.4449, 90.7766, ("kishoreganj",)),
+    ("টাঙ্গাইল", 24.2513, 89.9167, ("tangail",)),
+    # Chattogram Division (11)
+    ("চট্টগ্রাম", 22.3569, 91.7832, ("chattogram", "chittagong")),
+    ("কক্সবাজার", 21.4272, 92.0058, ("coxs bazar", "cox's bazar", "coxsbazar", "কক্স বাজার")),
+    ("কুমিল্লা", 23.4607, 91.1809, ("cumilla", "comilla")),
+    ("ব্রাহ্মণবাড়িয়া", 23.9571, 91.1119, ("brahmanbaria", "b baria")),
+    ("চাঁদপুর", 23.2333, 90.6713, ("chandpur",)),
+    ("লক্ষ্মীপুর", 22.9425, 90.8412, ("lakshmipur", "laxmipur")),
+    ("নোয়াখালী", 22.8696, 91.0994, ("noakhali", "নোয়াখালী")),
+    ("ফেনী", 23.0159, 91.3976, ("feni",)),
+    ("খাগড়াছড়ি", 23.1193, 91.9847, ("khagrachari", "khagrachhari")),
+    ("রাঙ্গামাটি", 22.6533, 92.1789, ("rangamati", "রাঙামাটি")),
+    ("বান্দরবান", 22.1953, 92.2184, ("bandarban",)),
+    # Rajshahi Division (8)
+    ("রাজশাহী", 24.3745, 88.6042, ("rajshahi",)),
+    ("বগুড়া", 24.8481, 89.3730, ("bogura", "bogra", "বগুড়া")),
+    ("জয়পুরহাট", 25.0968, 89.0227, ("joypurhat", "জয়পুরহাট")),
+    ("নওগাঁ", 24.7936, 88.9318, ("naogaon",)),
+    ("নাটোর", 24.4206, 89.0003, ("natore",)),
+    ("চাঁপাইনবাবগঞ্জ", 24.5965, 88.2775, ("chapainawabganj", "chapai nawabganj", "nawabganj", "চাপাইনবাবগঞ্জ")),
+    ("পাবনা", 24.0064, 89.2372, ("pabna",)),
+    ("সিরাজগঞ্জ", 24.4534, 89.7007, ("sirajganj",)),
+    # Khulna Division (10)
+    ("খুলনা", 22.8456, 89.5403, ("khulna",)),
+    ("বাগেরহাট", 22.6516, 89.7859, ("bagerhat",)),
+    ("সাতক্ষীরা", 22.7185, 89.0705, ("satkhira",)),
+    ("যশোর", 23.1664, 89.2081, ("jashore", "jessore")),
+    ("ঝিনাইদহ", 23.5448, 89.1539, ("jhenaidah", "jhenaidaha")),
+    ("মাগুরা", 23.4873, 89.4199, ("magura",)),
+    ("নড়াইল", 23.1725, 89.5127, ("narail", "নড়াইল")),
+    ("কুষ্টিয়া", 23.9013, 89.1205, ("kushtia", "কুষ্টিয়া")),
+    ("চুয়াডাঙ্গা", 23.6402, 88.8418, ("chuadanga", "চুয়াডাঙ্গা")),
+    ("মেহেরপুর", 23.7622, 88.6318, ("meherpur",)),
+    # Barishal Division (6)
+    ("বরিশাল", 22.7010, 90.3535, ("barishal", "barisal")),
+    ("ভোলা", 22.6859, 90.6482, ("bhola",)),
+    ("ঝালকাঠি", 22.6406, 90.1987, ("jhalokathi", "jhalokati", "ঝালকাঠী")),
+    ("পিরোজপুর", 22.5841, 89.9720, ("pirojpur",)),
+    ("বরগুনা", 22.1592, 90.1262, ("barguna",)),
+    ("পটুয়াখালী", 22.3596, 90.3299, ("patuakhali", "পটুয়াখালী")),
+    # Sylhet Division (4)
+    ("সিলেট", 24.8949, 91.8687, ("sylhet",)),
+    ("মৌলভীবাজার", 24.4829, 91.7774, ("moulvibazar", "maulvibazar")),
+    ("হবিগঞ্জ", 24.3749, 91.4155, ("habiganj",)),
+    ("সুনামগঞ্জ", 25.0658, 91.3950, ("sunamganj",)),
+    # Rangpur Division (8)
+    ("রংপুর", 25.7439, 89.2752, ("rangpur",)),
+    ("দিনাজপুর", 25.6217, 88.6355, ("dinajpur",)),
+    ("গাইবান্ধা", 25.3288, 89.5281, ("gaibandha",)),
+    ("কুড়িগ্রাম", 25.8054, 89.6362, ("kurigram", "কুড়িগ্রাম")),
+    ("লালমনিরহাট", 25.9923, 89.2847, ("lalmonirhat",)),
+    ("নীলফামারী", 25.9318, 88.8560, ("nilphamari",)),
+    ("পঞ্চগড়", 26.3411, 88.5542, ("panchagarh", "পঞ্চগড়")),
+    ("ঠাকুরগাঁও", 26.0337, 88.4617, ("thakurgaon",)),
+    # Mymensingh Division (4)
+    ("ময়মনসিংহ", 24.7471, 90.4203, ("mymensingh", "ময়মনসিংহ")),
+    ("জামালপুর", 24.9375, 89.9378, ("jamalpur",)),
+    ("নেত্রকোনা", 24.8703, 90.7279, ("netrokona", "netrakona", "নেত্রকোণা")),
+    ("শেরপুর", 25.0205, 90.0153, ("sherpur",)),
+    # Notable cities / hubs
+    ("সৈয়দপুর", 25.7777, 88.8917, ("saidpur", "সৈয়দপুর")),
+    ("সাভার", 23.8583, 90.2667, ("savar",)),
+    ("শ্রীমঙ্গল", 24.3065, 91.7296, ("sreemangal", "srimangal")),
+    ("কুয়াকাটা", 21.8167, 90.1167, ("kuakata", "কুয়াকাটা")),
+]
+
+_BD_CITY_COORDS: Dict[str, tuple[str, float, float]] = {}
+for _label, _lat, _lon, _aliases in _BD_LOCATIONS:
+    _norm_label = unicodedata.normalize("NFC", _label)
+    _BD_CITY_COORDS[_norm_label.lower()] = (_norm_label, _lat, _lon)
+    for _al in _aliases:
+        _BD_CITY_COORDS[unicodedata.normalize("NFC", _al).lower()] = (_norm_label, _lat, _lon)
+
+_SORTED_CITY_KEYS = sorted(_BD_CITY_COORDS.keys(), key=len, reverse=True)
 
 
 class WebResearchHelper:
     """Headless live weather, web search, and academic synthesis."""
 
+    @staticmethod
+    def _clean_location_candidate(text: str) -> str:
+        clean = unicodedata.normalize("NFC", text or "").lower()
+        noise = [
+            "weather", "temperature", "forecast", "climate", "abohawa", "tapmatra", "bristi",
+            "kemon", "koto", "hobe", "dekhao", "bolo", "janao", "ache", "aaj", "aj", "ajker",
+            "ekhon", "akhon", "current", "today", "now", "please",
+            "আবহাওয়া", "আবহাওয়া", "তাপমাত্রা", "বৃষ্টি", "কেমন", "আজকের", "আজ", "এখন",
+            "বর্তমান", "লাইভ", "live", "দেখাও", "বলো", "জানাও", "কত", "হবে", "কি", "কী",
+            "জেলার", "জেলা", "শহরের", "শহর", "district", "city", "in", "of", "at", "er", "r", "এর",
+        ]
+        for w in noise:
+            w_nfc = unicodedata.normalize("NFC", w)
+            clean = re.sub(rf"(^|[^\w\u0980-\u09FF]){re.escape(w_nfc)}($|[^\w\u0980-\u09FF])", " ", clean)
+        clean = re.sub(r"[?.,!।]+", " ", clean)
+        clean = re.sub(r"\s+", " ", clean).strip()
+        if not clean:
+            return ""
+        # Strip Bengali locative/possessive endings ("বগুড়ায়" -> "বগুড়া", "লন্ডনের" -> "লন্ডন")
+        for sfx in ("ের", "তে", "র", "য়", "য়", "ে"):
+            if len(clean) > len(sfx) + 2 and clean.endswith(sfx):
+                clean = clean[:-len(sfx)].strip()
+                break
+        return clean
+
     @classmethod
     def _extract_city(cls, query: str) -> tuple[str, float, float]:
-        lower = (query or "").lower()
-        for key, info in _BD_CITY_COORDS.items():
-            if key in lower:
-                return info
+        lower = unicodedata.normalize("NFC", query or "").lower()
+        for key in _SORTED_CITY_KEYS:
+            if key.isascii():
+                if re.search(rf"\b{re.escape(key)}\b", lower):
+                    return _BD_CITY_COORDS[key]
+            elif key in lower:
+                return _BD_CITY_COORDS[key]
 
-        # Try extracting explicit English city word after "in" / "at" or before "weather"
-        m = re.search(r"(?:weather\s+(?:in|of|at)\s+)([a-zA-Z\s]{2,25})", lower)
-        if m:
-            city_name = m.group(1).strip()
+        # Dynamic geocoding for any other district/upazila/world city (Bengali or English)
+        candidate = cls._clean_location_candidate(lower)
+        if candidate and len(candidate) >= 2:
             try:
-                geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(city_name)}&count=1"
-                with urllib.request.urlopen(geo_url, timeout=4) as r:
+                geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={urllib.parse.quote(candidate)}&count=1"
+                req = urllib.request.Request(geo_url, headers={"User-Agent": "VoiceMate/2.0"})
+                with urllib.request.urlopen(req, timeout=4) as r:
                     gdata = json.loads(r.read().decode("utf-8"))
                     results = gdata.get("results", [])
                     if results:
                         top = results[0]
-                        return top.get("name", city_name), float(top["latitude"]), float(top["longitude"])
+                        return top.get("name", candidate), float(top["latitude"]), float(top["longitude"])
             except Exception:
                 pass
 

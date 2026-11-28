@@ -94,6 +94,57 @@ class ContactHelper:
         return None
 
     @classmethod
+    def find_matching_contacts(cls, query: str) -> List[Dict[str, str]]:
+        """
+        Finds all saved contacts matching a name, relation, or phone digits,
+        ranked from exact match to partial/word match (enables disambiguation).
+        """
+        clean_q = (query or "").lower().strip()
+        if not clean_q:
+            return []
+
+        digits_q = re.sub(r"[^0-9]", "", clean_q)
+        scored: List[Tuple[int, Dict[str, str]]] = []
+        for idx, contact in enumerate(cls._load_contacts()):
+            name = (contact.get("name") or "").strip()
+            relation = (contact.get("relation") or "").strip()
+            phone = (contact.get("phone") or "").strip()
+            tg_user = (contact.get("telegram") or contact.get("username") or "").strip()
+            name_low = name.lower()
+            rel_low = relation.lower()
+            phone_digits = re.sub(r"[^0-9]", "", phone)
+
+            score = 0
+            if name_low == clean_q or (rel_low and rel_low == clean_q):
+                score = 100
+            elif digits_q and len(digits_q) >= 3 and phone_digits.endswith(digits_q):
+                score = 95
+            elif clean_q and (clean_q in name_low or (rel_low and clean_q in rel_low)):
+                score = 80
+            elif name_low and cls._contains_word(clean_q, name_low):
+                score = 70
+            elif tg_user and clean_q.lstrip("@") == tg_user.lower().lstrip("@"):
+                score = 95
+
+            if score > 0:
+                entry = {
+                    "index": str(len(scored) + 1),
+                    "name": name or phone,
+                    "title": f"{name} ({phone})" if phone else name,
+                    "phone": phone,
+                    "relation": relation,
+                    "telegram": tg_user,
+                }
+                scored.append((score, entry))
+
+        scored.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
+        results: List[Dict[str, str]] = []
+        for i, (_, entry) in enumerate(scored, start=1):
+            entry["index"] = str(i)
+            results.append(entry)
+        return results
+
+    @classmethod
     def make_call(cls, number: str, name: str) -> str:
         """
         Initiates call using Windows tel: URI handler (Phone Link, Skype, etc.)
