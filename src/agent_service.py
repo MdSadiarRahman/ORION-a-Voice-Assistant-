@@ -29,6 +29,7 @@ class AgentService:
     def __init__(self, on_state_change: Optional[Callable[[dict], None]] = None):
         AgentService._instance = self
         self.on_state_change = on_state_change
+        self.on_audio_level: Optional[Callable[[dict], None]] = None
 
         self.is_running = False
         self.is_listening = False
@@ -58,8 +59,18 @@ class AgentService:
             on_result=self.process_results,
             on_error=self._on_speech_error,
             on_ready=self._on_speech_ready,
-            is_speaking_checker=self._check_is_speaking
+            is_speaking_checker=self._check_is_speaking,
+            on_audio_level=self._handle_audio_level,
+            is_typing_checker=lambda: self.is_typing_mode,
         )
+
+    def _handle_audio_level(self, level_info: dict):
+        cb = getattr(self, "on_audio_level", None)
+        if cb and self.is_listening and not self._check_is_speaking():
+            try:
+                cb(level_info)
+            except Exception:
+                pass
 
     def _check_is_speaking(self) -> bool:
         return self.is_speaking or (self.tts is not None and self.tts.is_speaking)
@@ -260,6 +271,20 @@ class AgentService:
         # ২. সার্চ কুয়েরি উত্তরের অপেক্ষায় থাকলে
         if self.is_waiting_for_search:
             self.handle_search_query(spoken_text)
+            return
+
+        # ২ক. মাইক্রোফোন নয়েজ ক্যালিব্রেশন কমান্ড
+        recalib_kws = [
+            "recalibrate mic", "calibrate mic", "noise calibration",
+            "মাইক্রোফোন ক্যালিব্রেট", "নয়েজ ক্যালিব্রেট", "নয়েজ ক্যালিব্রেট",
+        ]
+        if any(kw in spoken_lower for kw in recalib_kws):
+            rec = getattr(self, "recognizer", None)
+            if rec and hasattr(rec, "recalibrate_noise"):
+                rec.recalibrate_noise()
+            msg = "মাইক্রোফোন নয়েজ ফ্লোর নতুন করে ক্যালিব্রেট করা হয়েছে।"
+            self._notify_state(msg)
+            self.speak(msg, start_listening_after=True)
             return
 
         # ২খ. সক্রিয় সিস্টেমেটিক ওয়ার্কফ্লো ফলো-আপ (YouTube, Google Search, WhatsApp, Telegram)

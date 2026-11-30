@@ -252,10 +252,14 @@ async function openSettings() {
     if (cfg) {
       const provEl = document.getElementById('cfgProvider');
       const langEl = document.getElementById('cfgLang');
+      const noiseEl = document.getElementById('cfgNoiseMode');
+      const biEl = document.getElementById('cfgBilingualAuto');
       const hintEl = document.getElementById('cfgKeyHint');
       const keyEl = document.getElementById('cfgApiKey');
       if (provEl) provEl.value = cfg.provider || 'auto';
       if (langEl) langEl.value = cfg.language || 'bn-BD';
+      if (noiseEl) noiseEl.value = cfg.noise_mode || 'auto';
+      if (biEl) biEl.checked = cfg.bilingual_auto !== undefined ? Boolean(cfg.bilingual_auto) : true;
       if (keyEl) keyEl.value = '';
       if (hintEl) {
         hintEl.textContent = cfg.has_api_key
@@ -279,17 +283,34 @@ async function saveSettings() {
   const provider = document.getElementById('cfgProvider')?.value || 'auto';
   const api_key = document.getElementById('cfgApiKey')?.value || '';
   const language = document.getElementById('cfgLang')?.value || 'bn-BD';
+  const noise_mode = document.getElementById('cfgNoiseMode')?.value || 'auto';
+  const bilingual_auto = Boolean(document.getElementById('cfgBilingualAuto')?.checked);
   try {
-    const res = await safeApi('save_settings', { provider, api_key, language });
+    const res = await safeApi('save_settings', { provider, api_key, language, noise_mode, bilingual_auto });
     if (res && res.status === 'ok') {
-      appendLog('SUCCESS', `সেটিংস সংরক্ষণ হয়েছে (Engine: ${provider}, Lang: ${language})`);
-      appendChat('SYSTEM', `সেটিংস আপডেট হয়েছে: Provider=${provider}, Language=${language}`, 'system');
+      appendLog('SUCCESS', `সেটিংস সংরক্ষণ হয়েছে (Engine: ${provider}, Lang: ${language}, Noise: ${noise_mode})`);
+      appendChat('SYSTEM', `সেটিংস আপডেট হয়েছে: Provider=${provider}, Language=${language}, NoiseShield=${noise_mode}`, 'system');
       closeSettings();
     } else {
       appendLog('ERROR', 'Settings save error: ' + (res?.message || 'unknown'));
     }
   } catch (e) {
     appendLog('ERROR', 'Settings save failed: ' + e);
+  }
+}
+
+async function recalibrateMic() {
+  playUiTick(840);
+  try {
+    const res = await safeApi('recalibrate_microphone');
+    if (res && res.status === 'ok') {
+      appendLog('INFO', `মাইক্রোফোন নয়েজ ফ্লোর নতুন করে ক্যালিব্রেট হচ্ছে (RMS Floor: ${res.noise_floor_rms ?? 'auto'})`);
+      appendChat('SYSTEM', 'মাইক্রোফোন নয়েজ ফ্লোর ক্যালিব্রেশন চালু হয়েছে — ১ সেকেন্ড চুপ থাকলে পরিবেশের শব্দের মাপ নেওয়া হবে।', 'system');
+    } else {
+      appendLog('WARN', 'Mic recalibrate notice: ' + (res?.message || 'unavailable'));
+    }
+  } catch (e) {
+    appendLog('ERROR', 'Mic recalibrate failed: ' + e);
   }
 }
 
@@ -763,6 +784,17 @@ async function safeApi(method, ...args) {
 let orbCanvas, orbCtx, orbAnim;
 let orbState = 'idle';
 let orbTime = 0;
+let liveAudioLevel = 0;
+let liveSpeechActive = false;
+
+window.onAudioLevel = function(info) {
+  if (!info || typeof info !== 'object') return;
+  const lvl = Number(info.level);
+  if (!Number.isNaN(lvl)) {
+    liveAudioLevel = Math.max(liveAudioLevel * 0.65, Math.min(1.0, lvl));
+  }
+  liveSpeechActive = Boolean(info.speech);
+};
 
 function initVisualizer() {
   orbCanvas = document.getElementById('orbCanvas');
@@ -870,10 +902,12 @@ function drawVisualizer() {
       let barH = 5 + Math.abs(waveAmp) * (24 * theme.ripple);
 
       if (orbState === 'listening') {
-        barH += Math.abs(Math.sin(orbTime * 4.5 + i * 0.8)) * 18;
+        const audioBoost = liveSpeechActive ? (10 + liveAudioLevel * 26) : (liveAudioLevel * 12);
+        barH += Math.abs(Math.sin(orbTime * 4.5 + i * 0.8)) * (10 + audioBoost);
       } else if (orbState === 'speaking') {
         barH += Math.abs(Math.cos(orbTime * 3.5 + i * 0.5)) * 16;
       }
+      liveAudioLevel = Math.max(0, liveAudioLevel * 0.965);
 
       const alpha = 0.2 + 0.45 * Math.min(barH / 35, 1);
       orbCtx.fillStyle = hexToRgba(theme.bars, alpha);

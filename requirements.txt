@@ -1,5 +1,8 @@
-# Core Voice & Speech Recognition
+# Core Voice, DSP Noise Suppression & Speech Recognition
 SpeechRecognition>=3.10.0
+sounddevice>=0.4.6
+numpy>=1.26.0
+scipy>=1.11.0
 pyttsx3>=2.90
 
 # Desktop OS Automation & Hardware Control

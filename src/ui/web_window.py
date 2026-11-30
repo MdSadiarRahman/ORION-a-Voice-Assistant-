@@ -177,33 +177,63 @@ class VoiceMateBridge:
         key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
         masked = f"{key[:6]}...{key[-4:]}" if len(key) > 12 else ("Configured" if key else "")
         provider = os.getenv("VOICEMATE_LLM_PROVIDER", "auto")
-        lang = getattr(getattr(self._agent, "recognizer", None), "language", "bn-BD")
+        rec = getattr(self._agent, "recognizer", None)
+        lang = getattr(rec, "language", "bn-BD")
+        noise_mode = getattr(rec, "noise_mode", os.getenv("VOICEMATE_NOISE_MODE", "auto"))
+        bilingual_auto = getattr(
+            rec,
+            "bilingual_auto",
+            os.getenv("VOICEMATE_BILINGUAL_AUTO", "true").lower() == "true",
+        )
         return {
             "provider": provider,
             "has_api_key": bool(key),
             "api_key_masked": masked,
             "language": lang,
+            "noise_mode": noise_mode,
+            "bilingual_auto": bool(bilingual_auto),
             "is_listening": bool(getattr(self._agent, "is_listening", False)),
         }
 
+    def recalibrate_microphone(self) -> dict:
+        """Triggers live ambient noise baseline recalibration."""
+        try:
+            rec = getattr(self._agent, "recognizer", None)
+            floor = rec.recalibrate_noise() if rec and hasattr(rec, "recalibrate_noise") else None
+            return {"status": "ok", "noise_floor_rms": floor}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
     def save_settings(self, settings: dict) -> dict:
-        """Persists LLM provider, Gemini API key, and voice language settings."""
+        """Persists LLM provider, Gemini API key, voice language, and noise suppression settings."""
         try:
             provider = (settings.get("provider") or "auto").strip().lower()
             api_key = (settings.get("api_key") or "").strip()
             language = (settings.get("language") or "bn-BD").strip()
+            noise_mode = (settings.get("noise_mode") or os.getenv("VOICEMATE_NOISE_MODE", "auto")).strip().lower()
+            bilingual_raw = settings.get("bilingual_auto")
+            bilingual_auto = (
+                bool(bilingual_raw)
+                if bilingual_raw is not None
+                else os.getenv("VOICEMATE_BILINGUAL_AUTO", "true").lower() == "true"
+            )
 
             os.environ["VOICEMATE_LLM_PROVIDER"] = provider
+            os.environ["VOICEMATE_NOISE_MODE"] = noise_mode
+            os.environ["VOICEMATE_BILINGUAL_AUTO"] = "true" if bilingual_auto else "false"
             if api_key:
                 os.environ["GEMINI_API_KEY"] = api_key
 
             # Update .env file cleanly
             env_path = ROOT / ".env"
             lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
-            updated_keys = {}
+            updated_keys = {
+                "VOICEMATE_LLM_PROVIDER": provider,
+                "VOICEMATE_NOISE_MODE": noise_mode,
+                "VOICEMATE_BILINGUAL_AUTO": "true" if bilingual_auto else "false",
+            }
             if api_key:
                 updated_keys["GEMINI_API_KEY"] = api_key
-            updated_keys["VOICEMATE_LLM_PROVIDER"] = provider
 
             new_lines = []
             seen = set()
@@ -230,11 +260,15 @@ class VoiceMateBridge:
                 if hasattr(de, "gemini"):
                     de.gemini.refresh_key(api_key if api_key else None)
             if hasattr(self._agent, "recognizer"):
-                self._agent.recognizer.language = language
+                rec = self._agent.recognizer
+                rec.language = language
+                rec.bilingual_auto = bilingual_auto
+                if hasattr(rec, "set_noise_mode"):
+                    rec.set_noise_mode(noise_mode)
 
             telem = self.get_telemetry()
             self._js(f"window.updateTelemetry && window.updateTelemetry({json.dumps(telem)})")
-            return {"status": "ok", "telemetry": telem}
+            return {"status": "ok", "telemetry": telem, "noise_mode": noise_mode, "bilingual_auto": bilingual_auto}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
@@ -361,6 +395,14 @@ def launch_web_window():
     state_callback = _build_state_callback(bridge_ref, window_ref)
 
     agent = AgentService(on_state_change=state_callback)
+
+    def audio_level_callback(level_info: dict):
+        bridge = bridge_ref[0]
+        window = window_ref[0]
+        if bridge and window:
+            bridge._js(f"window.onAudioLevel && window.onAudioLevel({json.dumps(level_info)})")
+
+    agent.on_audio_level = audio_level_callback
     agent.start()  # Start voice listener & background service on launch
 
     bridge = VoiceMateBridge(agent, None)

@@ -64,6 +64,8 @@ PREFERENCES_FILE = DATA_DIR / "app_preferences.json"
 # Voice & Language Settings
 DEFAULT_LANGUAGE = "bn-BD"
 SECONDARY_LANGUAGE = "en-US"
+VOICE_NOISE_MODE = os.getenv("VOICEMATE_NOISE_MODE", "auto")  # quiet | auto | noisy | aggressive
+VOICE_BILINGUAL_AUTO = os.getenv("VOICEMATE_BILINGUAL_AUTO", "true").lower() == "true"
 TTS_RATE = 160  # Words per minute
 TTS_VOLUME = 1.0
 
