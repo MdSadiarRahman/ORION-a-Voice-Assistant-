@@ -70,6 +70,15 @@ class ContextManager:
         self.awaiting_slot = None
         self.pending_action = None
 
+    def clear_stale_search_context(self):
+        """Resets pending slots and prior search/product memory when switching tasks cleanly."""
+        self.clear_awaiting_slot()
+        self.last_products = []
+        self.last_product_search = None
+        self.selected_product = None
+        self.last_youtube_query = ""
+        self.last_youtube_results = []
+
     def set_media_state(self, title: str, is_playing: bool = True):
         """Updates currently tracked multimedia session."""
         self.active_media_title = title
@@ -93,9 +102,23 @@ class ContextManager:
         clean_text = user_utterance.strip()
         lower_text = clean_text.lower()
 
+        from src.helpers.workflow_utils import (
+            is_search_prompt_cancellation,
+            is_standalone_command_barge_in,
+        )
+
         # 1. Awaiting Song Name Slot
         if self.awaiting_slot == "song_name":
             self.clear_awaiting_slot()
+            if is_search_prompt_cancellation(clean_text):
+                return {
+                    "intent": "cancel_action",
+                    "action": "abort_pending",
+                    "parameters": {},
+                    "source": "context_manager",
+                }
+            if is_standalone_command_barge_in(clean_text):
+                return None
             # If user said "Kamariya" or "Play Kamariya"
             from src.intelligence.intent_engine import IntentEngine
             song_title = IntentEngine.extract_song_title(clean_text)
@@ -110,6 +133,16 @@ class ContextManager:
         if self.awaiting_slot in ["search_query", "youtube_query"]:
             slot = self.awaiting_slot
             self.clear_awaiting_slot()
+            if is_search_prompt_cancellation(clean_text):
+                return {
+                    "intent": "cancel_action",
+                    "action": "abort_pending",
+                    "parameters": {},
+                    "source": "context_manager",
+                }
+            if is_standalone_command_barge_in(clean_text):
+                self.active_app = None
+                return None
             # If user explicitly asked to search
             is_explicit_search = any(w in lower_text for w in ["search", "সার্চ", "খুঁজো", "search for"])
             if is_explicit_search:

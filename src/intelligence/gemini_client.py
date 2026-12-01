@@ -7,6 +7,7 @@ Zero dependency on deprecated gRPC transports that can hang on Windows.
 import os
 import json
 import re
+import time
 import urllib.request
 import urllib.error
 from datetime import datetime
@@ -62,8 +63,9 @@ Example:
 
     _shared_working_model: Optional[str] = None
     _shared_dead_models: set[str] = set()
+    _net_backoff_until: float = 0.0
 
-    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None, timeout_seconds: float = 12.0):
+    def __init__(self, api_key: Optional[str] = None, model_name: Optional[str] = None, timeout_seconds: float = 7.5):
         self.api_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
         self.model_name = model_name or self.DEFAULT_MODELS[0]
         self.timeout = timeout_seconds
@@ -147,7 +149,7 @@ Example:
         Generates text using configured Gemini models with automatic fallback
         if a model returns 404/503 or times out.
         """
-        if not self.is_available():
+        if not self.is_available() or time.time() < GeminiClient._net_backoff_until:
             return None
 
         candidates = []
@@ -175,6 +177,7 @@ Example:
                 if text:
                     self._working_model = model
                     GeminiClient._shared_working_model = model
+                    GeminiClient._net_backoff_until = 0.0
                     return text
             except urllib.error.HTTPError as he:
                 if he.code in (400, 404):
@@ -187,6 +190,10 @@ Example:
                     he.close()
                 except Exception:
                     pass
+            except (urllib.error.URLError, TimeoutError, OSError):
+                # Network offline / DNS unreachable — back off briefly instead of stalling across 4 models
+                GeminiClient._net_backoff_until = time.time() + 15.0
+                return None
             except Exception:
                 continue
         return None

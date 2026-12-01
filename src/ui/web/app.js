@@ -606,7 +606,7 @@ window.onAgentStateChange = function(state) {
   const micBtn = document.getElementById('micBtn');
   if (micBtn) micBtn.classList.toggle('active', STATE.voiceActive);
 
-  if (state.message) {
+  if (state.message && state.emit_chat !== false) {
     appendChat('VoiceMate AI', state.message, 'agent');
   }
 };
@@ -643,9 +643,20 @@ function updateTelemetry(d) {
 }
 
 // ── Chat Stream Render Helper ───────────────────────────────────────
+let _lastUserBubble = { text: '', ts: 0 };
+
 function appendChat(sender, text, type) {
   const stream = document.getElementById('chatStream');
   if (!stream) return;
+
+  if (type === 'user') {
+    const nowMs = Date.now();
+    const cleanTxt = String(text || '').trim();
+    if (_lastUserBubble.text === cleanTxt && (nowMs - _lastUserBubble.ts) < 1800) {
+      return;
+    }
+    _lastUserBubble = { text: cleanTxt, ts: nowMs };
+  }
 
   const welcome = document.getElementById('chatWelcome');
   if (welcome) welcome.remove();
@@ -675,6 +686,9 @@ function appendChat(sender, text, type) {
   }
 
   stream.appendChild(bubble);
+  while (stream.children.length > 80) {
+    stream.firstElementChild.remove();
+  }
   stream.scrollTop = stream.scrollHeight;
 }
 
@@ -682,6 +696,9 @@ function appendChat(sender, text, type) {
 function appendLog(tag, msg) {
   const ts = new Date().toLocaleTimeString('en-GB', { hour12: false });
   allLogs.push({ ts, tag, msg });
+  if (allLogs.length > 250) {
+    allLogs.shift();
+  }
 
   const consoleBox = document.getElementById('teleConsole');
   if (!consoleBox) return;
@@ -695,6 +712,9 @@ function appendLog(tag, msg) {
   }
 
   consoleBox.appendChild(line);
+  while (consoleBox.children.length > 200) {
+    consoleBox.firstElementChild.remove();
+  }
   if (STATE.autoScroll) {
     consoleBox.scrollTop = consoleBox.scrollHeight;
   }
@@ -786,6 +806,25 @@ let orbState = 'idle';
 let orbTime = 0;
 let liveAudioLevel = 0;
 let liveSpeechActive = false;
+let lastOrbFrameTs = 0;
+
+// Precomputed trigonometry for 36 radial spectrum bars (avoids 72 Math.cos/sin per frame)
+const CIRCLE_BARS = 36;
+const CIRCLE_COS = new Float32Array(CIRCLE_BARS);
+const CIRCLE_SIN = new Float32Array(CIRCLE_BARS);
+for (let j = 0; j < CIRCLE_BARS; j++) {
+  const angle = (j / CIRCLE_BARS) * Math.PI * 2;
+  CIRCLE_COS[j] = Math.cos(angle);
+  CIRCLE_SIN[j] = Math.sin(angle);
+}
+
+const STATE_PALETTES = {
+  idle:      { core: '#8B5CF6', corona: '#7C3AED', ring1: '#7C3AED', ring2: '#A78BFA', ring3: '#6D28D9', barsRgb: '139,92,246',  speed: 0.75, ripple: 0.35 },
+  listening: { core: '#06B6D4', corona: '#0891B2', ring1: '#06B6D4', ring2: '#22D3EE', ring3: '#67E8F9', barsRgb: '6,182,212',   speed: 1.5,  ripple: 1.0  },
+  thinking:  { core: '#F59E0B', corona: '#D97706', ring1: '#7C3AED', ring2: '#F59E0B', ring3: '#A78BFA', barsRgb: '251,191,36',  speed: 2.1,  ripple: 0.85 },
+  speaking:  { core: '#10B981', corona: '#059669', ring1: '#06B6D4', ring2: '#10B981', ring3: '#34D399', barsRgb: '16,185,129',  speed: 1.4,  ripple: 0.9  },
+  offline:   { core: '#F43F5E', corona: '#BE123C', ring1: '#F43F5E', ring2: '#FB7185', ring3: '#E11D48', barsRgb: '244,63,94',   speed: 0.5,  ripple: 0.2  },
+};
 
 window.onAudioLevel = function(info) {
   if (!info || typeof info !== 'object') return;
@@ -820,10 +859,24 @@ function updateOrbState(st) {
   orbState = st;
 }
 
-function drawVisualizer() {
+function drawVisualizer(nowTs = 0) {
   if (!orbCanvas || !orbCtx) return;
   orbAnim = requestAnimationFrame(drawVisualizer);
-  orbTime += 0.018;
+
+  // Skip drawing when tab/window is hidden or canvas isn't laid out
+  if (document.hidden || orbCanvas.offsetParent === null) {
+    return;
+  }
+
+  // Adaptive frame pacing: ~30 FPS while active, ~10 FPS while idle/offline to save laptop CPU/GPU
+  const isIdle = (orbState === 'idle' || orbState === 'offline') && !liveSpeechActive && liveAudioLevel < 0.02;
+  const minFrameGap = isIdle ? 100 : 33;
+  if (nowTs && (nowTs - lastOrbFrameTs) < minFrameGap) {
+    return;
+  }
+  const dt = lastOrbFrameTs ? Math.min(0.12, (nowTs - lastOrbFrameTs) / 1000) : 0.033;
+  lastOrbFrameTs = nowTs || performance.now();
+  orbTime += dt * 1.1;
 
   try {
     const W = orbCanvas.width || 750;
@@ -833,72 +886,19 @@ function drawVisualizer() {
 
     orbCtx.clearRect(0, 0, W, H);
 
-    // ── State-Specific Palettes & Speeds ────────────────────────────────
-    const stateThemes = {
-      idle: {
-        core: '#8B5CF6',
-        corona: '#7C3AED',
-        ring1: '#7C3AED',
-        ring2: '#A78BFA',
-        ring3: '#6D28D9',
-        bars: '#8B5CF6',
-        speed: 0.75,
-        ripple: 0.35,
-      },
-      listening: {
-        core: '#06B6D4',
-        corona: '#0891B2',
-        ring1: '#06B6D4',
-        ring2: '#22D3EE',
-        ring3: '#67E8F9',
-        bars: '#06B6D4',
-        speed: 1.5,
-        ripple: 1.0,
-      },
-      thinking: {
-        core: '#F59E0B',
-        corona: '#D97706',
-        ring1: '#7C3AED',
-        ring2: '#F59E0B',
-        ring3: '#A78BFA',
-        bars: '#FBBF24',
-        speed: 2.1,
-        ripple: 0.85,
-      },
-      speaking: {
-        core: '#10B981',
-        corona: '#059669',
-        ring1: '#06B6D4',
-        ring2: '#10B981',
-        ring3: '#34D399',
-        bars: '#10B981',
-        speed: 1.4,
-        ripple: 0.9,
-      },
-      offline: {
-        core: '#F43F5E',
-        corona: '#BE123C',
-        ring1: '#F43F5E',
-        ring2: '#FB7185',
-        ring3: '#E11D48',
-        bars: '#F43F5E',
-        speed: 0.5,
-        ripple: 0.2,
-      }
-    };
-
-    const theme = stateThemes[orbState] || stateThemes.idle;
+    const theme = STATE_PALETTES[orbState] || STATE_PALETTES.idle;
     const spd = theme.speed;
+    const barsRgb = theme.barsRgb;
 
     // ── 1. Bilateral Wide Spectrum Harmonic Bars ─────────────────────────
-    const sideBars = 20;
+    const sideBars = 18;
     const barW = 3;
     const maxSpan = Math.min(W * 0.38, 260);
     const step = maxSpan / sideBars;
     const startOffset = 110; // start outside solar rings
 
     for (let i = 0; i < sideBars; i++) {
-      let waveAmp = Math.sin(orbTime * spd * 2.2 + i * 0.4);
+      const waveAmp = Math.sin(orbTime * spd * 2.2 + i * 0.4);
       let barH = 5 + Math.abs(waveAmp) * (24 * theme.ripple);
 
       if (orbState === 'listening') {
@@ -907,27 +907,24 @@ function drawVisualizer() {
       } else if (orbState === 'speaking') {
         barH += Math.abs(Math.cos(orbTime * 3.5 + i * 0.5)) * 16;
       }
-      liveAudioLevel = Math.max(0, liveAudioLevel * 0.965);
+      liveAudioLevel = Math.max(0, liveAudioLevel * 0.94);
 
-      const alpha = 0.2 + 0.45 * Math.min(barH / 35, 1);
-      orbCtx.fillStyle = hexToRgba(theme.bars, alpha);
+      const alpha = (0.2 + 0.45 * Math.min(barH / 35, 1)).toFixed(2);
+      orbCtx.fillStyle = `rgba(${barsRgb},${alpha})`;
 
-      // Right wing
       const rx = cx + startOffset + step * i;
       orbCtx.fillRect(rx - barW / 2, cy - barH / 2, barW, barH);
 
-      // Left wing
       const lx = cx - startOffset - step * i;
       orbCtx.fillRect(lx - barW / 2, cy - barH / 2, barW, barH);
     }
 
-    // ── 2. Reactive Circular Audio Spectrum Bars (surrounding core) ─────
-    const circleBars = 36;
+    // ── 2. Reactive Circular Audio Spectrum Bars (precomputed cos/sin) ──
     const innerR = 24;
+    orbCtx.lineWidth = 1.5;
 
-    for (let j = 0; j < circleBars; j++) {
-      const angle = (j / circleBars) * Math.PI * 2;
-      let circAmp = Math.sin(orbTime * spd * 3.0 + j * 0.6);
+    for (let j = 0; j < CIRCLE_BARS; j++) {
+      const circAmp = Math.sin(orbTime * spd * 3.0 + j * 0.6);
       let barLen = 5 + Math.abs(circAmp) * (14 * theme.ripple);
 
       if (orbState === 'listening') {
@@ -938,18 +935,12 @@ function drawVisualizer() {
         barLen += Math.abs(Math.sin(orbTime * 3.5 + j * 0.8)) * 10;
       }
 
-      const cosA = Math.cos(angle);
-      const sinA = Math.sin(angle);
-      const x1 = cx + cosA * innerR;
-      const y1 = cy + sinA * innerR;
-      const x2 = cx + cosA * (innerR + barLen);
-      const y2 = cy + sinA * (innerR + barLen);
-
+      const cosA = CIRCLE_COS[j];
+      const sinA = CIRCLE_SIN[j];
       orbCtx.beginPath();
-      orbCtx.moveTo(x1, y1);
-      orbCtx.lineTo(x2, y2);
-      orbCtx.lineWidth = 1.5;
-      orbCtx.strokeStyle = hexToRgba(theme.bars, Math.min(1, 0.45 + (barLen / 30) * 0.4));
+      orbCtx.moveTo(cx + cosA * innerR, cy + sinA * innerR);
+      orbCtx.lineTo(cx + cosA * (innerR + barLen), cy + sinA * (innerR + barLen));
+      orbCtx.strokeStyle = `rgba(${barsRgb},${Math.min(1, 0.45 + (barLen / 30) * 0.4).toFixed(2)})`;
       orbCtx.stroke();
     }
 
@@ -960,12 +951,12 @@ function drawVisualizer() {
       { rx: 96, ry: 34, tilt: -0.16, spd: spd * 0.75,  col: theme.ring3, dash: [8, 8], nodeSize: 3.0 },
     ];
 
-    solarRings.forEach((rObj) => {
+    for (let r = 0; r < solarRings.length; r++) {
+      const rObj = solarRings[r];
       orbCtx.save();
       orbCtx.translate(cx, cy);
       orbCtx.rotate(rObj.tilt);
 
-      // Orbit ellipse path (using scale + arc for 100% cross-engine compatibility)
       orbCtx.save();
       orbCtx.scale(1, rObj.ry / rObj.rx);
       orbCtx.beginPath();
@@ -973,50 +964,41 @@ function drawVisualizer() {
       orbCtx.setLineDash(rObj.dash);
       orbCtx.strokeStyle = hexToRgba(rObj.col, 0.65);
       orbCtx.lineWidth = 1.4;
-      orbCtx.shadowColor = rObj.col;
-      orbCtx.shadowBlur = 10;
       orbCtx.stroke();
       orbCtx.restore();
 
-      // Orbiting planetary node along the tilted ellipse
       const theta = orbTime * rObj.spd;
       const nx = rObj.rx * Math.cos(theta);
       const ny = rObj.ry * Math.sin(theta);
 
-      // Node trailing glow
       orbCtx.beginPath();
-      orbCtx.arc(nx, ny, rObj.nodeSize * 1.8, 0, Math.PI * 2);
-      orbCtx.fillStyle = hexToRgba(rObj.col, 0.35);
+      orbCtx.arc(nx, ny, rObj.nodeSize * 2.2, 0, Math.PI * 2);
+      orbCtx.fillStyle = hexToRgba(rObj.col, 0.28);
       orbCtx.fill();
 
-      // Node solid body
       orbCtx.beginPath();
       orbCtx.arc(nx, ny, rObj.nodeSize, 0, Math.PI * 2);
       orbCtx.fillStyle = '#FFFFFF';
-      orbCtx.shadowColor = rObj.col;
-      orbCtx.shadowBlur = 14;
       orbCtx.fill();
 
       orbCtx.restore();
-    });
+    }
 
-    // ── 4. Central Glowing Energy Core ──────────────────────────────────
+    // ── 4. Central Glowing Energy Core (lightweight multi-stop halo, zero shadowBlur) ─
     const breathFreq = orbState === 'idle' ? 1.6 : (orbState === 'thinking' ? 3.8 : 2.5);
     const pulse = 1 + 0.16 * Math.sin(orbTime * breathFreq);
     const coreRadius = 15 * pulse;
 
-    // Outer Corona Glow
-    const coronaGrad = orbCtx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius * 2.2);
-    coronaGrad.addColorStop(0, hexToRgba(theme.corona, 0.8));
-    coronaGrad.addColorStop(0.5, hexToRgba(theme.core, 0.35));
+    const coronaGrad = orbCtx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius * 2.6);
+    coronaGrad.addColorStop(0, hexToRgba(theme.corona, 0.85));
+    coronaGrad.addColorStop(0.45, hexToRgba(theme.core, 0.38));
     coronaGrad.addColorStop(1, 'transparent');
 
     orbCtx.beginPath();
-    orbCtx.arc(cx, cy, coreRadius * 2.2, 0, Math.PI * 2);
+    orbCtx.arc(cx, cy, coreRadius * 2.6, 0, Math.PI * 2);
     orbCtx.fillStyle = coronaGrad;
     orbCtx.fill();
 
-    // Core Solid Gradient with White Flare
     const coreGrad = orbCtx.createRadialGradient(cx, cy, 0, cx, cy, coreRadius);
     coreGrad.addColorStop(0, '#FFFFFF');
     coreGrad.addColorStop(0.35, hexToRgba(theme.core, 0.95));
@@ -1026,8 +1008,6 @@ function drawVisualizer() {
     orbCtx.beginPath();
     orbCtx.arc(cx, cy, coreRadius, 0, Math.PI * 2);
     orbCtx.fillStyle = coreGrad;
-    orbCtx.shadowColor = theme.core;
-    orbCtx.shadowBlur = 25 * pulse;
     orbCtx.fill();
 
   } catch (err) {
@@ -1035,12 +1015,15 @@ function drawVisualizer() {
   }
 }
 
+const _rgbaCache = Object.create(null);
 function hexToRgba(hex, alpha) {
+  const key = hex + '|' + alpha;
+  const cached = _rgbaCache[key];
+  if (cached) return cached;
   let c = hex.replace('#', '');
-  if (c.length === 3) c = c.split('').map(x => x + x).join('');
+  if (c.length === 3) c = c[0] + c[0] + c[1] + c[1] + c[2] + c[2];
   const num = parseInt(c, 16);
-  const r = (num >> 16) & 255;
-  const g = (num >> 8) & 255;
-  const b = num & 255;
-  return `rgba(${r},${g},${b},${alpha})`;
+  const val = `rgba(${(num >> 16) & 255},${(num >> 8) & 255},${num & 255},${alpha})`;
+  _rgbaCache[key] = val;
+  return val;
 }

@@ -9,6 +9,7 @@ from src.agent_service import AgentService
 from src.command_processor import CommandProcessor
 from src.helpers.contact_helper import ContactHelper
 from src.helpers.desktop_automation_helper import DesktopAutomationHelper
+from src.helpers.email_helper import EmailHelper
 from src.helpers.interactive_workflows import (
     FeatureWorkflowHub,
     GoogleSearchWorkflow,
@@ -204,6 +205,49 @@ class TestWhatsAppAndTelegramSystematicWorkflows(unittest.TestCase):
                 prefer_desktop=True,
             )
 
+    def test_send_vs_content_disambiguation_for_object_requests_in_whatsapp(self):
+        service = _make_test_service()
+
+        with patch.object(ContactHelper, "_load_contacts", return_value=list(SAMPLE_CONTACTS)), \
+             patch("src.helpers.interactive_workflows.AppHelper.open_app", return_value="WhatsApp ওপেন করা হচ্ছে"), \
+             patch.object(SmsHelper, "open_whatsapp_chat", return_value=(True, "whatsapp://send?phone=8801733333333")) as mock_wa_send:
+
+            # A. Active WhatsApp without recipient must NOT treat "আমার জন্য একটা গাড়ি" as a contact name!
+            service.process_results("হোয়াটসঅ্যাপ খোলো")
+            service.process_results("আমার জন্য একটা গাড়ি পাঠাও")
+            self.assertEqual(service.workflow_hub.whatsapp.state.draft_message, "আমার জন্য একটা গাড়ি পাঠাও")
+            self.assertEqual(service.workflow_hub.whatsapp.state.awaiting_slot, "recipient")
+            mock_wa_send.assert_not_called()
+
+            # B. Assign recipient -> confirms exact message including "পাঠাও"
+            service.process_results("আব্বু")
+            self.assertEqual(service.workflow_hub.whatsapp.state.awaiting_slot, "confirm_send")
+            self.assertEqual(service.workflow_hub.whatsapp.state.draft_message, "আমার জন্য একটা গাড়ি পাঠাও")
+
+            # C. Speaking another content request ending in পাঠাও while in confirm_send triggers safe disambiguation!
+            service.process_results("দ্রুত একটা বাইক পাঠাও")
+            self.assertEqual(service.workflow_hub.whatsapp.state.awaiting_slot, "ambiguous_send")
+            mock_wa_send.assert_not_called()
+
+            # D. Resolve ambiguity by appending onto draft, then explicitly send
+            service.process_results("যোগ করো")
+            self.assertEqual(service.workflow_hub.whatsapp.state.awaiting_slot, "confirm_send")
+            self.assertEqual(
+                service.workflow_hub.whatsapp.state.draft_message,
+                "আমার জন্য একটা গাড়ি পাঠাও দ্রুত একটা বাইক পাঠাও",
+            )
+            service.process_results("মেসেজ পাঠাও")
+            mock_wa_send.assert_called_once_with(
+                phone_number="01733333333",
+                message="আমার জন্য একটা গাড়ি পাঠাও দ্রুত একটা বাইক পাঠাও",
+                prefer_desktop=True,
+            )
+
+            # E. One-shot compose preserves "পাঠাও" inside message body
+            service.process_results("হোয়াটসঅ্যাপে আব্বুকে বলো আমার জন্য একটা গাড়ি পাঠাও")
+            self.assertEqual(service.workflow_hub.whatsapp.state.draft_message, "আমার জন্য একটা গাড়ি পাঠাও")
+            self.assertEqual(service.workflow_hub.whatsapp.state.awaiting_slot, "confirm_send")
+
     def test_cross_channel_switching_barge_in_and_backward_compatibility(self):
         # Verify CommandProcessor preserves existing routes
         with patch("webbrowser.open", return_value=True):
@@ -258,6 +302,18 @@ class TestUIAndBridgeParity(unittest.TestCase):
         bridge.run_toolkit_action("telegram_workflow", "@python_bd খোলো")
         bridge.send_command.assert_called_with("টেলিগ্রামে @python_bd খোলো")
 
+        bridge.run_toolkit_action("gmail_workflow", "")
+        bridge.send_command.assert_called_with("open gmail")
+
+    def test_coalesced_audio_level_pusher_instantiates_and_stops_cleanly(self):
+        from src.ui.web_window import _CoalescedAudioLevelPusher
+
+        pusher = _CoalescedAudioLevelPusher([None], [None], min_interval=0.25)
+        try:
+            pusher.push({"level": 0.4, "speech": True})
+        finally:
+            pusher.stop()
+
     def test_frontend_ids_keyframes_and_responsive_popover_rules(self):
         web_dir = Path(__file__).resolve().parent.parent / "src" / "ui" / "web"
         html = (web_dir / "index.html").read_text(encoding="utf-8")
@@ -277,6 +333,118 @@ class TestUIAndBridgeParity(unittest.TestCase):
         self.assertIn("@media (max-width: 1024px)", css)
         self.assertIn("@media (max-width: 760px)", css)
         self.assertIn("initInteractiveHoverSystem", js)
+
+    def test_ephemeral_listening_status_does_not_spam_chat_or_duplicate_logs(self):
+        from src.ui.web_window import _build_state_callback
+
+        bridge = VoiceMateBridge(agent=None)
+        bridge._js = Mock()
+        cb = _build_state_callback([bridge], [object()])
+
+        cb({"is_running": True, "is_listening": True, "is_speaking": False, "message": "আমি শুনছি..."})
+        cb({"is_running": True, "is_listening": True, "is_speaking": False, "message": "আমি শুনছি..."})
+
+        calls = [c.args[0] for c in bridge._js.call_args_list]
+        state_calls = [c for c in calls if "onAgentStateChange" in c]
+        log_calls = [c for c in calls if "appendLog" in c]
+        self.assertEqual(len(state_calls), 2)
+        self.assertTrue(all('"emit_chat": false' in c for c in state_calls))
+        # Second identical status within 8s is deduplicated cleanly
+        self.assertEqual(len(log_calls), 1)
+
+
+class TestGmailSystematicWorkflow(unittest.TestCase):
+    def test_spoken_email_normalization(self):
+        self.assertEqual(EmailHelper.normalize_spoken_email("sadiar@gmail.com"), "sadiar@gmail.com")
+        self.assertEqual(EmailHelper.normalize_spoken_email("sadiar at gmail dot com"), "sadiar@gmail.com")
+        self.assertEqual(
+            EmailHelper.normalize_spoken_email("tanvir.bd at the rate of gmail dot com"),
+            "tanvir.bd@gmail.com",
+        )
+        self.assertEqual(
+            EmailHelper.normalize_spoken_email("rahim এট জিমেইল ডট কম"),
+            "rahim@gmail.com",
+        )
+        self.assertEqual(
+            EmailHelper.normalize_spoken_email("rahim gmail com", allow_missing_at=True),
+            "rahim@gmail.com",
+        )
+
+    def test_end_to_end_open_gmail_compose_confirm_and_send(self):
+        service = _make_test_service()
+
+        with patch("src.helpers.email_helper.webbrowser.open", return_value=True) as mock_web, \
+             patch.object(DesktopAutomationHelper, "send_gmail_compose", return_value=True) as mock_send, \
+             patch.object(EmailHelper, "is_smtp_configured", return_value=False):
+
+            # 1. User says "open gmail" -> opens Gmail and asks if user wants to send
+            service.process_results("open gmail")
+            mock_web.assert_any_call("https://mail.google.com")
+            self.assertEqual(service.workflow_hub.get_active_channel(), "gmail")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "confirm_compose")
+            self.assertIn("পাঠাতে চান", service.speak.call_args.args[0])
+
+            # 2. User answers "হ্যাঁ" -> asks for recipient Gmail/name
+            service.process_results("হ্যাঁ")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "recipient")
+            self.assertIn("জিমেইল ঠিকানা বা নাম", service.speak.call_args.args[0])
+
+            # 3. User speaks a Gmail address -> asks what message to write
+            service.process_results("sadiar at gmail dot com")
+            self.assertEqual(service.workflow_hub.gmail.state.recipient_email, "sadiar@gmail.com")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "message")
+            self.assertIn("কী লিখতে চান", service.speak.call_args.args[0])
+
+            # 4. User speaks message -> opens Gmail Compose URL pre-filled & asks to send/pathao
+            service.process_results("আগামীকাল সকাল দশটায় ক্লাস আছে")
+            compose_url = mock_web.call_args.args[0]
+            self.assertIn("https://mail.google.com/mail/", compose_url)
+            self.assertIn("to=sadiar%40gmail.com", compose_url)
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "confirm_send")
+            self.assertIn("পাঠাও", service.speak.call_args.args[0])
+
+            # 5. User says "sent" -> dispatches Gmail Send shortcut & resets workflow cleanly
+            service.process_results("sent")
+            mock_send.assert_called_once()
+            self.assertIsNone(service.workflow_hub.get_active_channel())
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "")
+
+            # 6. Next command runs freely without getting stuck
+            service.process_results("সময় কত")
+            self.assertIn("এখন সময় হলো", service.speak.call_args.args[0])
+
+    def test_gmail_contact_email_pragmatic_send_disambiguation_and_escape(self):
+        service = _make_test_service()
+        email_contacts = [
+            {"name": "রহিম", "phone": "01711111111", "relation": "Friend", "email": "rahim.friend@gmail.com"},
+        ]
+
+        with patch.object(ContactHelper, "_load_contacts", return_value=email_contacts), \
+             patch("src.helpers.email_helper.webbrowser.open", return_value=True), \
+             patch.object(DesktopAutomationHelper, "send_gmail_compose", return_value=True) as mock_send, \
+             patch.object(EmailHelper, "is_smtp_configured", return_value=False):
+
+            service.process_results("জিমেইল খোলো")
+            service.process_results("হ্যাঁ")
+            service.process_results("রহিম")
+            self.assertEqual(service.workflow_hub.gmail.state.recipient_email, "rahim.friend@gmail.com")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "message")
+
+            # Dictating content ending in "পাঠাও" saves it as email draft rather than sending
+            service.process_results("আমার জন্য একটা গাড়ি পাঠাও")
+            self.assertEqual(service.workflow_hub.gmail.state.draft_body, "আমার জন্য একটা গাড়ি পাঠাও")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "confirm_send")
+            mock_send.assert_not_called()
+
+            # Explicit "পাঠাও" sends the composed Gmail
+            service.process_results("পাঠাও")
+            mock_send.assert_called_once()
+
+            # Declining compose clears awaiting state immediately
+            service.process_results("open gmail")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "confirm_compose")
+            service.process_results("না")
+            self.assertEqual(service.workflow_hub.gmail.state.awaiting_slot, "")
 
 
 if __name__ == "__main__":

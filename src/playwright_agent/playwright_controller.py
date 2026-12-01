@@ -1,8 +1,11 @@
 """Playwright actions for media playback, web navigation, and screenshots."""
 
 import atexit
+import importlib
+import importlib.util
 import queue
 import re
+import sys
 import threading
 from datetime import datetime
 from typing import Any
@@ -68,7 +71,7 @@ class PlaywrightController:
                 }
 
         try:
-            from playwright.sync_api import sync_playwright
+            sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
 
             settings = get_playwright_settings()
             if action == "persistent_session":
@@ -100,6 +103,19 @@ class PlaywrightController:
 
     @classmethod
     def play_youtube_and_verify(cls, query: str) -> dict[str, Any]:
+        # Fast direct-Chrome fallback when Playwright isn't installed in this environment
+        if importlib.util.find_spec("playwright") is None and "playwright.sync_api" not in sys.modules:
+            _ok, title, msg, watch_url = SearchHelper.play_youtube_song(query)
+            browser_opened = bool("watch?v=" in (watch_url or "") and "খোলা হয়েছে" in (msg or ""))
+            return {
+                "success": False,
+                "action": "play_youtube",
+                "browser_opened": browser_opened,
+                "title": title,
+                "url": watch_url,
+                "message": msg,
+            }
+
         task = {"query": query, "ready": threading.Event()}
         with cls._music_lock:
             if cls._music_worker is None or not cls._music_worker.is_alive():
@@ -139,7 +155,7 @@ class PlaywrightController:
     @classmethod
     def _run_music_worker(cls) -> None:
         try:
-            from playwright.sync_api import sync_playwright
+            sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
 
             settings = get_playwright_settings()
             profile_dir = PLAYWRIGHT_PROFILES_DIR / "music"

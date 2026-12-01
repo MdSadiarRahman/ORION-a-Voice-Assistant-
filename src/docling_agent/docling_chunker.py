@@ -4,6 +4,7 @@ Implements Docling's Pattern C:
 Preserves hierarchical headings context, table formatting, and prevents token overflow
 for LLM RAG pipelines and assistant long-term memory.
 """
+import importlib
 from typing import List, Dict, Any, Union
 from pathlib import Path
 
@@ -27,7 +28,7 @@ class DoclingHybridChunker:
         """
         if is_docling_installed() and not isinstance(doc_input, str):
             try:
-                from docling.chunking import HybridChunker
+                HybridChunker = importlib.import_module("docling.chunking").HybridChunker
                 chunker = HybridChunker(max_tokens=max_tokens)
                 chunks_raw = list(chunker.chunk(doc_input))
 

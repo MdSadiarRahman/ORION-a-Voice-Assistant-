@@ -4,6 +4,7 @@ Implements Docling Patterns A & B:
 - Pattern A: Basic Universal Conversion (PDF, DOCX, PPTX, XLSX, Markdown)
 - Pattern B: Advanced Pipeline (OCR + Deep Layout Analysis + TableFormer)
 """
+import importlib
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 
@@ -65,9 +66,11 @@ class DoclingConverter:
         # Check if full Docling ML engine is available
         if is_docling_installed():
             try:
-                from docling.document_converter import DocumentConverter, PdfFormatOption
-                from docling.datamodel.pipeline_options import PdfPipelineOptions
-                from docling.datamodel.base_models import InputFormat
+                doc_conv_mod = importlib.import_module("docling.document_converter")
+                DocumentConverter = doc_conv_mod.DocumentConverter
+                PdfFormatOption = doc_conv_mod.PdfFormatOption
+                PdfPipelineOptions = importlib.import_module("docling.datamodel.pipeline_options").PdfPipelineOptions
+                InputFormat = importlib.import_module("docling.datamodel.base_models").InputFormat
 
                 ocr_enabled = do_ocr if do_ocr is not None else DOCLING_DO_OCR
                 tab_enabled = do_tables if do_tables is not None else DOCLING_DO_TABLES

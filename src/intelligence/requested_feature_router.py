@@ -23,12 +23,15 @@ class RequestedFeatureRouter:
         "চালু করুন ",
         "খোলো ",
         "খুলো ",
+        "kholo ",
+        "khulo ",
         "ওপেন করো ",
         "ওপেন ",
     )
     _OPEN_SUFFIXES = (
         " open koro", " ওপেন করো", " খোলো", " খুলো", " খুলে দাও",
         " খুলে দিন", " চালু করো", " চালু করুন",
+        " kholo", " khulo", " kholo koro", " khulo koro",
         " open", " launch",
     )
     _DOCUMENT_TERMS = (

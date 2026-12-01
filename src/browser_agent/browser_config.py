@@ -2,9 +2,11 @@
 Browser Agent Configuration & Environment Resolver.
 Ensures browser-use repository path is properly registered and configured.
 """
+import importlib
 import sys
 import os
 from pathlib import Path
+from typing import Any, Optional, Tuple
 from config import (
     BROWSER_USE_REPO_DIR,
     BROWSER_TYPE,
@@ -19,14 +21,17 @@ if BROWSER_USE_REPO_DIR.exists():
     if repo_str not in sys.path:
         sys.path.insert(0, repo_str)
 
+def load_browser_use_classes() -> Optional[Tuple[Any, Any]]:
+    """Dynamically loads (Agent, Browser) from optional browser_use when available."""
+    try:
+        browser_use = importlib.import_module("browser_use")
+        return getattr(browser_use, "Agent"), getattr(browser_use, "Browser")
+    except Exception:
+        return None
+
 def is_browser_use_available() -> bool:
     """Checks if the core browser_use module and its agent dependencies are importable."""
-    try:
-        import browser_use
-        from browser_use import Agent, Browser
-        return True
-    except Exception:
-        return False
+    return load_browser_use_classes() is not None
 
 def get_browser_settings() -> dict:
     return {

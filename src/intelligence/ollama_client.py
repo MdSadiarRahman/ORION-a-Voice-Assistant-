@@ -64,16 +64,17 @@ Schema:
 
     def is_available(self) -> bool:
         """
-        Fast health-check with 15-second TTL cache.
+        Fast health-check with TTL cache (45s negative TTL, 15s positive TTL).
         Returns True ONLY if Ollama server is reachable AND has at least one model pulled.
         """
         now = time.time()
-        if self._cached_available is not None and (now - self._last_check_time < 15.0):
+        ttl = 15.0 if self._cached_available else 45.0
+        if self._cached_available is not None and (now - self._last_check_time < ttl):
             return self._cached_available
 
         try:
             req = urllib.request.Request(f"{self.host}/api/tags", headers={"User-Agent": "VoiceMate/2.0"})
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with urllib.request.urlopen(req, timeout=0.45) as resp:
                 if resp.status == 200:
                     data = json.loads(resp.read().decode("utf-8"))
                     models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]

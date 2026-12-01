@@ -34,9 +34,9 @@ class ContactHelper:
         return cls._load_contacts()
 
     @classmethod
-    def add_contact(cls, name: str, phone: str, relation: str = "") -> bool:
+    def add_contact(cls, name: str, phone: str = "", relation: str = "", email: str = "") -> bool:
         contacts = cls._load_contacts()
-        contacts.append({"name": name, "phone": phone, "relation": relation})
+        contacts.append({"name": name, "phone": phone, "relation": relation, "email": email})
         return cls._save_contacts(contacts)
 
     @staticmethod
@@ -109,16 +109,22 @@ class ContactHelper:
             name = (contact.get("name") or "").strip()
             relation = (contact.get("relation") or "").strip()
             phone = (contact.get("phone") or "").strip()
+            email = (contact.get("email") or "").strip()
             tg_user = (contact.get("telegram") or contact.get("username") or "").strip()
             name_low = name.lower()
             rel_low = relation.lower()
+            email_low = email.lower()
             phone_digits = re.sub(r"[^0-9]", "", phone)
 
             score = 0
             if name_low == clean_q or (rel_low and rel_low == clean_q):
                 score = 100
+            elif email_low and email_low == clean_q:
+                score = 98
             elif digits_q and len(digits_q) >= 3 and phone_digits.endswith(digits_q):
                 score = 95
+            elif email_low and clean_q and clean_q in email_low:
+                score = 88
             elif clean_q and (clean_q in name_low or (rel_low and clean_q in rel_low)):
                 score = 80
             elif name_low and cls._contains_word(clean_q, name_low):
@@ -127,11 +133,13 @@ class ContactHelper:
                 score = 95
 
             if score > 0:
+                detail = email or phone
                 entry = {
                     "index": str(len(scored) + 1),
-                    "name": name or phone,
-                    "title": f"{name} ({phone})" if phone else name,
+                    "name": name or phone or email,
+                    "title": f"{name} ({detail})" if detail else name,
                     "phone": phone,
+                    "email": email,
                     "relation": relation,
                     "telegram": tg_user,
                 }

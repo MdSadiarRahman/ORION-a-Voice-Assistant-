@@ -14,6 +14,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import Optional
 
 try:
     import webview
@@ -126,6 +127,7 @@ class VoiceMateBridge:
             "Play Music": "ইউটিউবে একটি গান প্লে করো",
             "YouTube Workflow": "chrome এ youtube এ নিয়ে যাও",
             "Google Search": "chrome এ google এ যাও",
+            "Gmail": "open gmail",
             "WhatsApp": "হোয়াটসঅ্যাপ খোলো",
             "Telegram": "টেলিগ্রাম খোলো",
             "Battery Status": "আমার ল্যাপটপের চার্জ কতটুকু আছে",
@@ -167,6 +169,8 @@ class VoiceMateBridge:
             cmd = f"হোয়াটসঅ্যাপে {param}" if param else "হোয়াটসঅ্যাপ খোলো"
         elif agent_name == "telegram_workflow":
             cmd = f"টেলিগ্রামে {param}" if param else "টেলিগ্রাম খোলো"
+        elif agent_name == "gmail_workflow":
+            cmd = f"জিমেইলে {param}" if param else "open gmail"
         else:
             return {"status": "error", "message": f"Unsupported toolkit action: {agent_name}"}
 
@@ -317,23 +321,35 @@ class VoiceMateBridge:
 # ══════════════════════════════════════════════════════════════════════════════
 #  Agent state → JavaScript push
 # ══════════════════════════════════════════════════════════════════════════════
+_EPHEMERAL_STATUS_MESSAGES = {
+    "আমি শুনছি...",
+    "অ্যাসিস্ট্যান্ট কথা বলছে...",
+    "আমি লিখছি... বলুন",
+    "অ্যাসিস্ট্যান্ট প্রস্তুত",
+    "অ্যাসিস্ট্যান্ট সক্রিয় করা হয়েছে",
+    "অ্যাসিস্ট্যান্ট বন্ধ করা হয়েছে",
+    "মাইক্রোফোন মিউট করা হয়েছে (টাইপ করে কমান্ড দিন)",
+}
+
+
 def _build_state_callback(bridge_ref: list, window_ref: list):
     """
     Returns a callback that maps AgentService state dict → JS call.
-    Uses list references so the closure captures the mutable container.
+    Separates ephemeral HUD status indicators from conversational chat bubbles
+    and deduplicates consecutive status logs to prevent UI flooding.
     """
+    last_log = {"msg": "", "ts": 0.0}
+
     def on_state_change(state: dict):
         bridge = bridge_ref[0]
         window = window_ref[0]
-        if not window:
+        if not window or not bridge:
             return
 
-        # Map internal keys → clean state dict for JS
         is_running   = state.get("is_running", True)
         is_listening = state.get("is_listening", False)
         is_speaking  = state.get("is_speaking",  False)
-        is_typing    = state.get("is_typing_mode", False)
-        message      = state.get("message", "")
+        message      = (state.get("message") or "").strip()
 
         if not is_running:
             js_state = "offline"
@@ -346,20 +362,97 @@ def _build_state_callback(bridge_ref: list, window_ref: list):
         else:
             js_state = "idle"
 
+        emit_chat = bool(message) and (message not in _EPHEMERAL_STATUS_MESSAGES) and (not message.startswith("শোনা গেছে: "))
+        # Push recognized voice transcript once as 'user' chat bubble cleanly
+        if message.startswith("শোনা গেছে: "):
+            spoken_txt = message.split("শোনা গেছে: ", 1)[1].strip()
+            if spoken_txt:
+                bridge._js(f"window.appendChat && window.appendChat('আপনি', {json.dumps(spoken_txt)}, 'user')")
+
         payload = json.dumps({
             "state":      js_state,
             "message":    message,
+            "emit_chat":  emit_chat,
             "is_running": is_running,
         })
 
         bridge._js(f"window.onAgentStateChange && window.onAgentStateChange({payload})")
 
-        # Also push log
+        # Deduplicate repeated ephemeral telemetry logs within 8s
         if message:
+            now = time.time()
+            is_ephem = message in _EPHEMERAL_STATUS_MESSAGES
+            if is_ephem and last_log["msg"] == message and (now - last_log["ts"] < 8.0):
+                return
+            last_log["msg"] = message
+            last_log["ts"] = now
             tag = "AGENT" if js_state in ["thinking", "speaking"] else ("SUCCESS" if js_state in ["idle", "listening"] else "INFO")
             bridge._js(f"window.appendLog && window.appendLog({json.dumps(tag)}, {json.dumps(message)})")
 
     return on_state_change
+
+
+class _CoalescedAudioLevelPusher:
+    """Pushes throttled, coalesced microphone energy telemetry without blocking WebView UI thread."""
+
+    def __init__(self, bridge_ref: list, window_ref: list, min_interval: float = 0.28):
+        self._bridge_ref = bridge_ref
+        self._window_ref = window_ref
+        self._min_interval = min_interval
+        self._lock = threading.Lock()
+        self._event = threading.Event()
+        self._latest: Optional[dict] = None
+        self._last_sent_level = -1.0
+        self._last_sent_speech: Optional[bool] = None
+        self._last_emit_ts = 0.0
+        self._stopped = False
+        self._worker = threading.Thread(target=self._run, daemon=True)
+        self._worker.start()
+
+    def push(self, info: dict) -> None:
+        if self._stopped or not info:
+            return
+        now = time.time()
+        lvl = float(info.get("level", 0.0) or 0.0)
+        sp = bool(info.get("speech", False))
+        # Skip noisy micro-jitters when level change is tiny and speech state unchanged
+        if (
+            self._last_sent_speech == sp
+            and abs(lvl - self._last_sent_level) < 0.08
+            and (now - self._last_emit_ts < 1.2)
+        ):
+            return
+        with self._lock:
+            self._latest = dict(info)
+        self._event.set()
+
+    def stop(self) -> None:
+        self._stopped = True
+        self._event.set()
+
+    def _run(self) -> None:
+        while not self._stopped:
+            self._event.wait(timeout=1.0)
+            self._event.clear()
+            if self._stopped:
+                break
+            now = time.time()
+            wait_left = self._min_interval - (now - self._last_emit_ts)
+            if wait_left > 0:
+                time.sleep(wait_left)
+            with self._lock:
+                payload_dict = self._latest
+                self._latest = None
+            if not payload_dict:
+                continue
+            bridge = self._bridge_ref[0]
+            window = self._window_ref[0]
+            if not bridge or not window:
+                continue
+            self._last_emit_ts = time.time()
+            self._last_sent_level = float(payload_dict.get("level", 0.0) or 0.0)
+            self._last_sent_speech = bool(payload_dict.get("speech", False))
+            bridge._js(f"window.onAudioLevel && window.onAudioLevel({json.dumps(payload_dict)})")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -395,15 +488,8 @@ def launch_web_window():
     state_callback = _build_state_callback(bridge_ref, window_ref)
 
     agent = AgentService(on_state_change=state_callback)
-
-    def audio_level_callback(level_info: dict):
-        bridge = bridge_ref[0]
-        window = window_ref[0]
-        if bridge and window:
-            bridge._js(f"window.onAudioLevel && window.onAudioLevel({json.dumps(level_info)})")
-
-    agent.on_audio_level = audio_level_callback
-    agent.start()  # Start voice listener & background service on launch
+    audio_pusher = _CoalescedAudioLevelPusher(bridge_ref, window_ref, min_interval=0.28)
+    agent.on_audio_level = audio_pusher.push
 
     bridge = VoiceMateBridge(agent, None)
     bridge_ref[0] = bridge
@@ -425,6 +511,7 @@ def launch_web_window():
 
     def on_closing():
         # Clear window references immediately so agent.stop() never calls evaluate_js on a closing window
+        audio_pusher.stop()
         window_ref[0] = None
         bridge._set_window(None)
         threading.Thread(target=agent.stop, daemon=True).start()
@@ -434,16 +521,17 @@ def launch_web_window():
     # Start battery polling thread
     _start_battery_poll(bridge)
 
-    # Push initial telemetry after the DOM is ready
+    # Start voice service cleanly after DOM loads so GUI opens instantly without audio startup delay
     def on_loaded():
-        time.sleep(0.3)
+        time.sleep(0.25)
         try:
             telem = bridge.get_telemetry()
             payload = json.dumps(telem)
             bridge._js(f"window.updateTelemetry && window.updateTelemetry({payload})")
             bridge._js("window.appendLog && window.appendLog('SUCCESS', 'VoiceMate AI Neural Core সংযুক্ত')")
-            init_state = json.dumps({"state": "idle", "message": "অ্যাসিস্ট্যান্ট প্রস্তুত", "is_running": True})
+            init_state = json.dumps({"state": "idle", "message": "অ্যাসিস্ট্যান্ট প্রস্তুত", "emit_chat": False, "is_running": True})
             bridge._js(f"window.onAgentStateChange && window.onAgentStateChange({init_state})")
+            threading.Thread(target=agent.start, daemon=True).start()
         except Exception as e:
             print(f"[Bridge] on_loaded error: {e}", flush=True)
 
@@ -452,6 +540,7 @@ def launch_web_window():
     print(f"[Bridge] Loading: {INDEX_HTML}", flush=True)
     webview.start(debug=False)
     # Ensure agent stops cleanly after window loop exits
+    audio_pusher.stop()
     window_ref[0] = None
     bridge._set_window(None)
     agent.stop()

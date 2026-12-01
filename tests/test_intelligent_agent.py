@@ -192,6 +192,21 @@ class TestIntelligentAgent(unittest.TestCase):
         res = client.analyze_query("Something complex")
         self.assertIsNone(res)
 
+    def test_youtube_awaiting_slot_does_not_hijack_new_app_command(self):
+        """7. Awaiting YouTube slot escapes cleanly on standalone app commands & 'python open' doesn't match 'yt'."""
+        py_res = FastCommandRouter.match("python open")
+        self.assertIsNone(py_res)
+
+        with patch("src.helpers.app_helper.AppHelper.open_app", return_value="notepad ওপেন করা হচ্ছে"):
+            res1, _ = self.engine.process_query("Open YouTube")
+            self.assertEqual(self.engine.context.awaiting_slot, "youtube_query")
+
+            res2, reply2 = self.engine.process_query("notepad open")
+            self.assertEqual(res2.intent, Intent.OPEN_APPLICATION)
+            self.assertEqual(res2.parameters.get("app_name"), "notepad")
+            self.assertIn("notepad", reply2.lower())
+            self.assertIsNone(self.engine.context.awaiting_slot)
+
 
 if __name__ == "__main__":
     unittest.main()

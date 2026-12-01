@@ -71,16 +71,18 @@ class IntentRouter:
 
         # 5. OPEN_APPLICATION — Bengali / Banglish / English
         open_prefix = re.match(
-            r"^(?:open|launch|start|খোলো|খুলো|চালু\s*করো|chalu\s*koro|kholo)\s+(.+)$", lower
+            r"^(?:open|launch|start|খোলো|খুলো|চালু\s*করো|chalu\s*koro|kholo|khulo)\s+(.+)$", lower
         )
         open_suffix = re.match(
-            r"^(.+?)\s+(?:open|open\s*koro|kholo|chalu\s*koro|খোলো|খুলো|চালু\s*করো)$", lower
+            r"^(.+?)\s+(?:open|open\s*koro|kholo|khulo|chalu\s*koro|খোলো|খুলো|চালু\s*করো)$", lower
         )
         app_target = None
         if open_prefix:
             app_target = open_prefix.group(1).strip()
         elif open_suffix:
             app_target = open_suffix.group(1).strip()
+        if app_target in {"youtub", "you tube"}:
+            app_target = "youtube"
         if app_target and not any(ext in app_target for ext in [".pdf", ".docx", ".txt", ".xlsx", ".pptx", "file", "ফাইল", "ওয়েবসাইট", "ওয়েবসাইট", "website"]):
             return RoutedIntent("OPEN_APPLICATION", 0.90, {"app_name": app_target})
 

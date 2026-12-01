@@ -15,7 +15,14 @@ from typing import Any, Dict, List, Optional
 from src.helpers.desktop_automation_helper import DesktopAutomationHelper
 from src.helpers.media_controller import MediaController
 from src.helpers.search_helper import SearchHelper
-from src.helpers.workflow_utils import normalize_digits_lower, strip_fillers
+from src.helpers.workflow_utils import (
+    OPEN_ACTION_VERBS,
+    has_youtube_mention,
+    is_search_prompt_cancellation,
+    is_standalone_command_barge_in,
+    normalize_digits_lower,
+    strip_fillers,
+)
 
 
 @dataclass
@@ -23,6 +30,7 @@ class YouTubeWorkflowState:
     """Stateful memory for an active Chrome/YouTube session."""
 
     active: bool = False
+    awaiting_query: bool = False
     browser: str = "chrome"
     last_query: str = ""
     last_search_bar_text: str = ""
@@ -33,6 +41,7 @@ class YouTubeWorkflowState:
 
     def reset(self) -> None:
         self.active = False
+        self.awaiting_query = False
         self.last_query = ""
         self.last_search_bar_text = ""
         self.last_results = []
@@ -51,11 +60,12 @@ class YouTubeWorkflowManager:
         "টাইপিং মোড", "টাইপ করা শুরু", "typing mode", "start typing",
         "notepad", "নোটপ্যাড", "calculator", "ক্যালকুলেটর", "gmail", "জিমেইল",
         "কল করো", "ফোন করো", "মেসেজ পাঠাও", "sms", "স্ক্রিনশট", "screenshot",
-        "হোয়াটসঅ্যাপ", "whatsapp",
+        "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ", "whatsapp", "টেলিগ্রাম", "telegram",
+        "ফেসবুক", "facebook", "maps", "ম্যাপ", "drive", "ড্রাইভ",
     )
 
     def __init__(self, state: Optional[YouTubeWorkflowState] = None):
-        self.state = state if state is not None else YouTubeWorkflowState()
+        self.state = state if isinstance(state, YouTubeWorkflowState) else YouTubeWorkflowState()
 
     @property
     def is_active(self) -> bool:
@@ -81,6 +91,7 @@ class YouTubeWorkflowManager:
         raw_text: str,
         is_active: bool = False,
         has_results: bool = False,
+        awaiting_query: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """
         Detects interactive YouTube workflow actions and returns a structured dict:
@@ -93,7 +104,7 @@ class YouTubeWorkflowManager:
 
         norm = normalize_digits_lower(text)
 
-        has_yt = any(w in norm for w in ("youtube", "ইউটিউব"))
+        has_yt = has_youtube_mention(norm)
         has_search_bar = any(
             w in norm
             for w in (
@@ -105,9 +116,11 @@ class YouTubeWorkflowManager:
             w in norm for w in ("chrome", "ক্রোম", "browser", "ব্রাউজার")
         )
 
-        # Avoid hijacking explicit non-YouTube domains when active without YouTube markers
-        if not has_yt and not has_search_bar:
+        # Avoid hijacking explicit non-YouTube domains or unrelated top-level commands
+        if not has_yt:
             if any(gw in norm for gw in cls._NON_YOUTUBE_GUARD_WORDS):
+                return None
+            if awaiting_query and is_standalone_command_barge_in(text):
                 return None
 
         # 1. Explicit exit/close YouTube workflow
@@ -122,7 +135,7 @@ class YouTubeWorkflowManager:
             return {"action": "exit_youtube", "close_window": close_window}
 
         # 2. Clear and replace search bar: "সার্চ বার মুছে ... লেখো / সার্চ করো"
-        if is_active or has_yt or has_search_bar:
+        if is_active or has_yt:
             replace_match = re.search(
                 r"(?:(?:youtube|ইউটিউব(?:ের)?)\s*)?(?:(?:সার্চ\s*বার(?:ের)?|search\s*bar)\s*(?:এর\s*)?)?"
                 r"(?:এটা|ওটা|আগের\s*(?:লেখা|সার্চ)|সব)?\s*"
@@ -164,7 +177,7 @@ class YouTubeWorkflowManager:
             "খালি করো", "clear search bar", "clear the search", "clear youtube search",
             "erase search", "search bar clear", "muche felo", "muche dao",
         )
-        if (is_active or has_yt or has_search_bar) and (
+        if (is_active or has_yt) and (
             any(kw in norm for kw in clear_kws)
             or (
                 any(w in norm for w in ("মুছে", "clear", "ক্লিয়ার", "ক্লিয়ার", "খালি", "erase"))
@@ -235,7 +248,7 @@ class YouTubeWorkflowManager:
             return {"action": "list_results"}
 
         # 7. Focus/type/search in YouTube Search Bar
-        if has_search_bar:
+        if has_search_bar and (is_active or has_yt):
             submit = not any(
                 w in norm
                 for w in (
@@ -275,10 +288,7 @@ class YouTubeWorkflowManager:
                     }
 
         # 9. Enter Chrome YouTube workflow explicitly
-        open_verbs = (
-            "খোলো", "খুলো", "খুলে দাও", "খুলে", "ওপেন", "open", "চালু",
-            "যাও", "নিয়ে যাও", "নিয়ে যাও", "চলো", "go to", "launch", "kholo", "jao", "chalu",
-        )
+        open_verbs = OPEN_ACTION_VERBS
         non_open_actions = (
             "সার্চ", "search", "খুঁজো", "খুঁজুন", "প্লে", "play", "চালাও", "বাজাও", "শোনাও", "গান", "song",
         )
@@ -286,8 +296,8 @@ class YouTubeWorkflowManager:
             leftover = cls._strip_fillers(
                 text,
                 [
-                    "youtube", "ইউটিউব", "ইউটিউবে", "ইউটিউবের", "chrome", "ক্রোম",
-                    "ক্রোমে", "browser", "ব্রাউজার", "ব্রাউজারে", "এ", "এর", "তে",
+                    "youtube", "youtub", "you tube", "ইউটিউব", "ইউটিউবে", "ইউটিউবের",
+                    "chrome", "ক্রোম", "ক্রোমে", "browser", "ব্রাউজার", "ব্রাউজারে", "এ", "এর", "তে",
                     "দিয়ে", "দিয়ে", "গিয়ে", "গিয়ে", "in", "on", "to", "with",
                     "আমারে", "আমাকে", "আমার", "please", "দাও", "করো", "করুন", "app", "অ্যাপ",
                 ]
@@ -296,7 +306,32 @@ class YouTubeWorkflowManager:
             if not leftover or has_chrome_or_browser or len(norm.split()) <= 6:
                 return {"action": "open_chrome_youtube"}
 
+        # 10. Active prompt awaiting user's next plain search query after opening YouTube
+        if is_active and awaiting_query:
+            if is_search_prompt_cancellation(text):
+                return {"action": "cancel_awaiting_query"}
+            if not (has_chrome_or_browser and any(w in norm for w in ("সার্চ", "search", "খুঁজো", "খুঁজুন"))):
+                extracted_q = cls._extract_prompt_query(text)
+                if extracted_q:
+                    return {
+                        "action": "search_bar_type",
+                        "query": extracted_q,
+                        "submit": True,
+                        "from_awaiting_query": True,
+                    }
+
         return None
+
+    @classmethod
+    def _extract_prompt_query(cls, raw_text: str) -> str:
+        """Cleans conversational framing from a direct search-topic reply without stripping query prepositions."""
+        strip_words = [
+            "youtube", "youtub", "you tube", "ইউটিউব", "ইউটিউবে", "ইউটিউবের",
+            "সার্চ করো", "সার্চ করুন", "সার্চ", "খুঁজে দাও", "খুঁজো", "খুঁজুন",
+            "দেখাও", "দাও", "বলো", "আমি", "আমার", "please", "search for", "search",
+        ]
+        cleaned = cls._strip_fillers(raw_text, strip_words)
+        return cleaned or (raw_text or "").strip(" ,.|:-")
 
     @classmethod
     def _extract_search_bar_query(cls, raw_text: str) -> str:
@@ -304,7 +339,7 @@ class YouTubeWorkflowManager:
         # Try targeted capture between search bar marker and trailing verb
         patterns = [
             r"(?:search\s*bar|সার্চ\s*বার|সার্চবার|সার্চ\s*বক্স)\s*(?:এ|তে|এতে|in|on|a|e)?\s+(.+)$",
-            r"(?:youtube|ইউটিউব(?:ে|ের)?)\s+(?:খুলে\s+)?(?:search|সার্চ)\s*(?:করো|করুন)?\s+(.+)$",
+            r"(?:youtube|youtub|ইউটিউব(?:ে|ের)?)\s+(?:খুলে\s+)?(?:search|সার্চ)\s*(?:করো|করুন)?\s+(.+)$",
         ]
         candidate = text
         for pat in patterns:
@@ -314,11 +349,11 @@ class YouTubeWorkflowManager:
                 break
 
         strip_words = [
-            "youtube", "ইউটিউব", "ইউটিউবে", "ইউটিউবের", "chrome", "ক্রোম", "ক্রোমে",
+            "youtube", "youtub", "you tube", "ইউটিউব", "ইউটিউবে", "ইউটিউবের", "chrome", "ক্রোম", "ক্রোমে",
             "browser", "ব্রাউজার", "ব্রাউজারে", "search bar", "searchbox", "search box",
             "সার্চ বার", "সার্চ বারে", "সার্চবার", "সার্চ বক্স", "সার্চ", "search",
             "লেখো", "লিখো", "লিখ", "টাইপ", "type", "write", "enter", "খুঁজো", "খুঁজুন",
-            "দেখাও", "নতুন করে", "করে", "দাও", "করো", "করুন", "খুলে", "যাও",
+            "দেখাও", "নতুন করে", "করে", "দাও", "করো", "করুন", "খুলে", "khulo", "kholo", "যাও",
             "এন্টার দিও না", "শুধু", "likho", "koro", "a", "e", "এ", "তে", "এর", "ইন", "in", "for", "on",
         ]
         return cls._strip_fillers(candidate, strip_words)
@@ -377,17 +412,23 @@ class YouTubeWorkflowManager:
             raw_text,
             is_active=effective_active,
             has_results=bool(self.state.last_results),
+            awaiting_query=bool(effective_active and self.state.awaiting_query),
         )
         if not parsed:
+            if self.state.awaiting_query:
+                self.state.awaiting_query = False
             return None
 
         action = parsed["action"]
         self.state.last_updated = time.time()
+        if action not in {"open_chrome_youtube", "focus_search_bar", "clear_search"}:
+            self.state.awaiting_query = False
 
         if action == "open_chrome_youtube":
+            self.state.reset()
             opened = SearchHelper.open_youtube_in_chrome("https://www.youtube.com")
-            self.state.active = True
             self.state.browser = "chrome"
+            self.state.last_updated = time.time()
             if not opened:
                 return {
                     "handled": True,
@@ -395,28 +436,39 @@ class YouTubeWorkflowManager:
                     "success": False,
                     "reply": "ক্রোম ব্রাউজারে ইউটিউব খোলা যায়নি।",
                 }
+            self.state.active = True
+            self.state.awaiting_query = True
             return {
                 "handled": True,
                 "action": action,
                 "success": True,
-                "reply": (
-                    "ক্রোম ব্রাউজারে ইউটিউব খোলা হয়েছে। এখন আপনি বলতে পারেন: "
-                    "'সার্চ বারে ... লেখো', 'মুছে ফেলো', অথবা টাইটেল/নম্বর বলে ভিডিও প্লে করতে পারেন।"
-                ),
+                "awaiting_input": True,
+                "reply": "ক্রোম ব্রাউজারে ইউটিউব খোলা হয়েছে। আপনি ইউটিউবে কী সার্চ করতে চান?",
+            }
+
+        if action == "cancel_awaiting_query":
+            return {
+                "handled": True,
+                "action": action,
+                "success": True,
+                "reply": "ঠিক আছে, ইউটিউব সার্চ বাতিল করা হয়েছে। বলুন এখন কী করতে পারি?",
             }
 
         if action == "focus_search_bar":
             self._ensure_chrome_youtube_open()
+            self.state.awaiting_query = True
             DesktopAutomationHelper.focus_youtube_search_bar()
             return {
                 "handled": True,
                 "action": action,
                 "success": True,
+                "awaiting_input": True,
                 "reply": "ইউটিউবের সার্চ বার ফোকাস করা হয়েছে। কী লিখবো বা সার্চ করবো বলুন?",
             }
 
         if action == "clear_search":
             self._ensure_chrome_youtube_open()
+            self.state.awaiting_query = True
             DesktopAutomationHelper.clear_youtube_search_bar()
             if self._playwright_available():
                 from src.playwright_agent.playwright_controller import PlaywrightController
@@ -428,12 +480,14 @@ class YouTubeWorkflowManager:
                 "handled": True,
                 "action": action,
                 "success": True,
+                "awaiting_input": True,
                 "reply": "ইউটিউবের সার্চ বারের লেখা মুছে ফেলা হয়েছে। নতুন কী সার্চ করবো বলুন?",
             }
 
         if action in ("search_bar_type", "replace_search"):
             query = parsed["query"]
             submit = bool(parsed.get("submit", True))
+            from_awaiting_query = bool(parsed.get("from_awaiting_query", False))
             clear_first = True
 
             was_active = self.state.active
@@ -441,9 +495,10 @@ class YouTubeWorkflowManager:
             self.state.browser = "chrome"
             self.state.last_search_bar_text = query
 
-            # Type straight into live Chrome YouTube search bar if Chrome/YouTube window is open
+            # For explicit search-bar edits type into active Chrome YouTube search bar;
+            # for direct prompt replies open the exact YouTube search URL cleanly to avoid tab bleed.
             typed_in_chrome = False
-            if was_active:
+            if was_active and (not from_awaiting_query or not submit):
                 typed_in_chrome = DesktopAutomationHelper.type_in_youtube_search_bar(
                     query, clear_first=clear_first, submit=submit
                 )
@@ -599,7 +654,7 @@ class YouTubeWorkflowManager:
             }
 
         if action == "exit_youtube":
-            self.state.active = False
+            self.state.reset()
             if parsed.get("close_window"):
                 DesktopAutomationHelper.close_current_app()
             return {

@@ -269,6 +269,71 @@ class TestInteractiveYouTubeWorkflowRouting(unittest.TestCase):
             self.assertEqual(res4.action, "youtube_play_by_selection")
             self.assertIn("Lilabali", reply4)
 
+    def test_chrome_daraz_search_then_youtube_khulo_asks_and_searches_cleanly(self):
+        service = self._make_agent_service()
+
+        with patch("webbrowser.open", return_value=True) as mock_web, \
+             patch.object(SearchHelper, "search_in_google", wraps=SearchHelper.search_in_google) as mock_gg, \
+             patch.object(SearchHelper, "search_in_youtube", wraps=SearchHelper.search_in_youtube) as mock_yt, \
+             patch.object(SearchHelper, "search_youtube_videos", return_value=list(SAMPLE_VIDEOS)), \
+             patch("src.helpers.app_helper.AppHelper.open_app", return_value="notepad ওপেন করা হচ্ছে"):
+
+            # 1. Chrome Daraz search first
+            service.process_results("chrome daraz search koro")
+            mock_gg.assert_called_once_with("daraz")
+            self.assertEqual(service.workflow_hub.get_active_channel(), "google")
+
+            # 2. Switch to YouTube with Banglish "youtube khulo" -> must NOT search "daraz" or "khulo"
+            mock_yt.reset_mock()
+            service.process_results("youtube khulo")
+            mock_yt.assert_not_called()
+            mock_web.assert_any_call("https://www.youtube.com")
+            self.assertEqual(service.workflow_hub.get_active_channel(), "youtube")
+            self.assertFalse(service.workflow_hub.google.is_active)
+            self.assertTrue(service.youtube_workflow.state.awaiting_query)
+            spoken_prompt = service.speak.call_args.args[0]
+            self.assertIn("কী সার্চ করতে চান", spoken_prompt)
+
+            # 3. User answers plainly what to search -> searches ONLY new query in YouTube & clears prompt wait
+            service.process_results("coke studio bangla")
+            mock_yt.assert_called_once_with("coke studio bangla")
+            self.assertEqual(service.youtube_workflow.state.last_query, "coke studio bangla")
+            self.assertFalse(service.youtube_workflow.state.awaiting_query)
+
+            # 4. Subsequent command runs independently without being stuck on YouTube
+            service.process_results("নোটপ্যাড ওপেন করো")
+            self.assertIn("notepad", service.speak.call_args.args[0].lower())
+            self.assertIsNone(service.workflow_hub.get_active_channel())
+
+    def test_youtube_open_variants_cancel_and_waiting_search_escape(self):
+        service = self._make_agent_service()
+
+        with patch("webbrowser.open", return_value=True), \
+             patch.object(SearchHelper, "search_in_google") as mock_gg, \
+             patch.object(SearchHelper, "search_in_youtube") as mock_yt, \
+             patch.object(SearchHelper, "search_youtube_videos", return_value=list(SAMPLE_VIDEOS)):
+
+            # Prompt waiting on Google -> "youtub khulo" escapes old search wait cleanly
+            service.process_results("গুগল")
+            self.assertTrue(service.is_waiting_for_search)
+            service.process_results("youtub khulo")
+            self.assertFalse(service.is_waiting_for_search)
+            mock_gg.assert_not_called()
+            mock_yt.assert_not_called()
+            self.assertTrue(service.youtube_workflow.state.awaiting_query)
+
+            # Cancelling awaiting prompt clears waiting flag cleanly
+            service.process_results("থাক লাগবে না")
+            self.assertFalse(service.youtube_workflow.state.awaiting_query)
+
+            # "youtube open" -> barge-in with time query escapes without searching "সময় কত" on YouTube
+            service.process_results("youtube open")
+            self.assertTrue(service.youtube_workflow.state.awaiting_query)
+            service.process_results("সময় কত")
+            mock_yt.assert_not_called()
+            self.assertFalse(service.youtube_workflow.state.awaiting_query)
+            self.assertIn("এখন সময় হলো", service.speak.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

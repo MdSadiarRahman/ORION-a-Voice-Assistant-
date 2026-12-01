@@ -9,7 +9,6 @@ from src.intelligence.context_manager import ContextManager
 from src.intelligence.ollama_client import OllamaClient
 from src.intelligence.action_verifier import ActionVerifier
 from src.intelligence.safety_guard import SafetyGuard
-from src.intelligence.decision_engine import HybridDecisionEngine
 
 __all__ = [
     "Intent",
@@ -21,3 +20,10 @@ __all__ = [
     "SafetyGuard",
     "HybridDecisionEngine",
 ]
+
+
+def __getattr__(name: str):
+    if name == "HybridDecisionEngine":
+        from src.intelligence.decision_engine import HybridDecisionEngine
+        return HybridDecisionEngine
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

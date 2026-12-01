@@ -60,12 +60,21 @@ class HybridDecisionEngine:
         if not raw_text:
             return IntentResult(Intent.UNKNOWN, "none", 0.0), ""
 
+        from src.helpers.workflow_utils import is_assistant_status_echo
+        if is_assistant_status_echo(raw_text):
+            return IntentResult(Intent.UNKNOWN, "echo_ignored", 0.0, raw_query=raw_text), ""
+
         # -------------------------------------------------------------
         # STEP 0: Zero-Cost Python Rules (IntentRouter + ToolRegistry)
         # -------------------------------------------------------------
         routed = self.intent_router.route(raw_text)
+        skip_step0_for_wf = (
+            routed.intent in {"WEB_SEARCH", "OPEN_FILE"}
+            and FeatureWorkflowHub.detect_stateless_workflow(raw_text) is not None
+        )
         if (
-            routed.confidence >= 0.85
+            not skip_step0_for_wf
+            and routed.confidence >= 0.85
             and routed.intent != "OPEN_APPLICATION"
             and self.tool_registry.has_tool(routed.intent)
         ):
@@ -106,9 +115,10 @@ class HybridDecisionEngine:
             self.context.clear_awaiting_slot()
             wf_res = self.workflow_hub.execute_command(raw_text, allow_stateless=True)
         elif not yt_parsed:
-            # Handle Google, WhatsApp, and Telegram systematic workflows cleanly
-            allow_stateless = FeatureWorkflowHub.detect_stateless_workflow(raw_text) in {"google", "whatsapp", "telegram"}
-            if active_ch in {"google", "whatsapp", "telegram"} or allow_stateless:
+            # Handle Google, Gmail, WhatsApp, Telegram, and Dynamic Workspace systematic workflows cleanly
+            detected_ch = FeatureWorkflowHub.detect_stateless_workflow(raw_text)
+            allow_stateless = detected_ch in {"google", "gmail", "whatsapp", "telegram", "workspace"}
+            if active_ch in {"google", "gmail", "whatsapp", "telegram", "workspace"} or allow_stateless:
                 wf_res = self.workflow_hub.execute_command(raw_text, allow_stateless=allow_stateless)
 
         if wf_res and wf_res.get("handled"):
@@ -117,6 +127,10 @@ class HybridDecisionEngine:
             ch = wf_res.get("channel") or self.workflow_hub.get_active_channel()
             if ch == "youtube" and wf_res.get("results"):
                 self.context.set_youtube_results(wf_res.get("query", ""), wf_res["results"])
+            elif ch == "workspace":
+                ws_state = self.workflow_hub.workspace.state
+                app_tag = "explorer" if ws_state.mode == "explorer" else (ws_state.active_browser or "chrome")
+                self.context.set_active_app(app_tag)
             elif ch:
                 self.context.set_active_app(ch)
             else:
@@ -324,6 +338,10 @@ class HybridDecisionEngine:
             song = params.get("song_name") or "bangla top song"
             success, title, msg, watch_url = MediaController.play_youtube(song)
             if not success:
+                if "watch?v=" in (watch_url or "") and "খোলা হয়েছে" in (msg or ""):
+                    self.context.set_active_app("youtube")
+                    self.context.is_media_playing = False
+                    return f"ইউটিউবে '{title}' ওপেন করা হয়েছে।"
                 return msg or "ইউটিউবে গানটি চালু করা যায়নি।"
             verified, verify_msg = ActionVerifier.verify_youtube_playback(
                 watch_url,
@@ -373,14 +391,24 @@ class HybridDecisionEngine:
         if intent == Intent.OPEN_APPLICATION:
             app = params.get("app_name", "chrome")
             disp = params.get("display_name", app)
+            self.context.clear_stale_search_context()
 
             if app == "youtube":
+                self.workflow_hub.activate_channel_context("youtube")
+                self.youtube_workflow.state.reset()
                 SearchHelper.open_website("https://www.youtube.com")
                 self.context.set_active_app("youtube")
                 self.context.set_awaiting_slot("youtube_query")
                 self.youtube_workflow.state.active = True
                 return "ইউটিউব ওপেন করা হয়েছে। আপনি কি দেখতে বা শুনতে চান?"
 
+            if app in {"gmail", "google mail"}:
+                wf_res = self.workflow_hub.execute_command("open gmail", allow_stateless=True)
+                if wf_res and wf_res.get("handled"):
+                    self.context.set_active_app("gmail")
+                    return wf_res.get("reply", "জিমেইল খোলা হয়েছে।")
+
+            self.workflow_hub.reset()
             res_msg = AppHelper.open_app(app)
             verified, verified_msg = ActionVerifier.verify_app_launch(disp, res_msg)
             if verified:
@@ -472,13 +500,10 @@ class HybridDecisionEngine:
 
         # 10. DESKTOP NAVIGATION
         if intent == Intent.DESKTOP_NAVIGATION:
-            if action == "scroll_up":
-                DesktopAutomationHelper.scroll_up()
-                return "উপরে যাওয়া হচ্ছে"
-            elif action == "scroll_down":
-                DesktopAutomationHelper.scroll_down()
-                return "নিচে যাওয়া হচ্ছে"
-            elif action == "go_home":
+            nav_reply = DesktopAutomationHelper.execute_vertical_navigation(action)
+            if nav_reply:
+                return nav_reply
+            if action == "go_home":
                 DesktopAutomationHelper.go_home()
                 return "ডেস্কটপ দেখানো হচ্ছে"
 

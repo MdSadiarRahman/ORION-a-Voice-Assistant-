@@ -94,13 +94,23 @@ class BatteryHelper:
             return
         cls._is_monitoring = True
 
+        def _sleep_interruptible(seconds: float):
+            waited = 0.0
+            while cls._is_monitoring and waited < seconds:
+                step = min(0.5, seconds - waited)
+                time.sleep(step)
+                waited += step
+
         def loop():
+            delay = max(1.0, float(interval_seconds))
+            # Wait one interval first so initial battery announcements never interrupt the opening greeting
+            _sleep_interruptible(delay)
             while cls._is_monitoring:
                 try:
                     cls.check_battery_status_message(speak_callback)
                 except Exception:
                     pass
-                time.sleep(interval_seconds)
+                _sleep_interruptible(delay)
 
         cls._monitor_thread = threading.Thread(target=loop, daemon=True)
         cls._monitor_thread.start()

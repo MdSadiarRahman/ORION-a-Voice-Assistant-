@@ -94,26 +94,22 @@ html, body {
 .cosmic-orb {
   position: absolute;
   border-radius: 50%;
-  filter: blur(90px);
-  opacity: 0.35;
+  opacity: 0.42;
   pointer-events: none;
-  animation: floatOrb 12s ease-in-out infinite alternate;
 }
 .orb-violet {
-  width: 550px;
-  height: 550px;
-  background: radial-gradient(circle, #7C3AED 0%, transparent 70%);
-  top: -120px;
-  left: 15%;
+  width: 620px;
+  height: 620px;
+  background: radial-gradient(circle, rgba(124, 58, 237, 0.34) 0%, rgba(124, 58, 237, 0.1) 42%, transparent 72%);
+  top: -140px;
+  left: 14%;
 }
 .orb-cyan {
-  width: 450px;
-  height: 450px;
-  background: radial-gradient(circle, #06B6D4 0%, transparent 70%);
-  bottom: -100px;
-  right: 10%;
-  animation-duration: 16s;
-  animation-direction: alternate-reverse;
+  width: 520px;
+  height: 520px;
+  background: radial-gradient(circle, rgba(6, 182, 212, 0.3) 0%, rgba(6, 182, 212, 0.08) 42%, transparent 72%);
+  bottom: -120px;
+  right: 8%;
 }
 
 .cosmic-grid {
@@ -152,6 +148,9 @@ html, body {
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+}
+.splash-overlay.dismissed * {
+  animation: none !important;
 }
 
 .splash-rings {
@@ -326,9 +325,9 @@ html, body {
   align-items: center;
   justify-content: space-between;
   padding: 0 24px;
-  background: rgba(13, 14, 26, 0.7);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: rgba(13, 14, 26, 0.84);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border-bottom: 1px solid rgba(124, 58, 237, 0.28);
   box-shadow: 0 4px 30px rgba(0, 0, 0, 0.6), 0 0 20px rgba(124, 58, 237, 0.1);
 }
@@ -348,12 +347,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: center;
-  filter: drop-shadow(0 0 10px rgba(124, 58, 237, 0.6));
-  animation: hexGlow 3s ease-in-out infinite alternate;
-}
-@keyframes hexGlow {
-  0% { filter: drop-shadow(0 0 8px rgba(124, 58, 237, 0.4)); }
-  100% { filter: drop-shadow(0 0 16px rgba(6, 182, 212, 0.7)); }
+  filter: drop-shadow(0 0 8px rgba(124, 58, 237, 0.5));
 }
 
 .logo-name {
@@ -856,24 +850,20 @@ html, body {
   font-size: 14px;
   line-height: 1.65;
 }
-/* User messages right-aligned (violet-to-indigo glass gradient) */
+/* User messages right-aligned (violet-to-indigo glass gradient; parent .chat-stream provides glass backdrop) */
 .chat-bubble.user .bubble-body {
-  background: linear-gradient(135deg, rgba(124, 58, 237, 0.32) 0%, rgba(79, 70, 229, 0.24) 100%);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.36) 0%, rgba(79, 70, 229, 0.28) 100%);
   border: 1px solid rgba(124, 58, 237, 0.45);
   border-top-right-radius: 4px;
-  box-shadow: 0 4px 24px rgba(124, 58, 237, 0.2), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  box-shadow: 0 4px 20px rgba(124, 58, 237, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
-/* VoiceMate messages left-aligned (dark frosted glass with 3px cyan left-accent border) */
+/* VoiceMate messages left-aligned (dark frosted card with 3px cyan left-accent border) */
 .chat-bubble.agent .bubble-body {
-  background: rgba(13, 14, 26, 0.82);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: rgba(13, 14, 26, 0.88);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-left: 3px solid var(--cyan);
   border-top-left-radius: 4px;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.5), -4px 0 16px rgba(6, 182, 212, 0.15);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.45), -4px 0 14px rgba(6, 182, 212, 0.14);
 }
 .bubble-time {
   font-family: 'JetBrains Mono', monospace;
@@ -1039,19 +1029,18 @@ html, body {
   position: absolute;
   top: -50px;
   right: -50px;
-  width: 140px;
-  height: 140px;
+  width: 170px;
+  height: 170px;
   border-radius: 50%;
-  filter: blur(50px);
-  opacity: 0.15;
+  opacity: 0.22;
   pointer-events: none;
-  transition: opacity 0.3s ease;
+  transition: opacity 0.25s ease;
 }
-.mission-card[data-accent="cyan"] .mc-glow { background: var(--cyan); }
-.mission-card[data-accent="violet"] .mc-glow { background: var(--violet); }
-.mission-card[data-accent="emerald"] .mc-glow { background: var(--emerald); }
-.mission-card[data-accent="amber"] .mc-glow { background: var(--amber); }
-.mission-card:hover .mc-glow { opacity: 0.35; }
+.mission-card[data-accent="cyan"] .mc-glow { background: radial-gradient(circle, rgba(6, 182, 212, 0.55) 0%, transparent 70%); }
+.mission-card[data-accent="violet"] .mc-glow { background: radial-gradient(circle, rgba(124, 58, 237, 0.55) 0%, transparent 70%); }
+.mission-card[data-accent="emerald"] .mc-glow { background: radial-gradient(circle, rgba(16, 185, 129, 0.55) 0%, transparent 70%); }
+.mission-card[data-accent="amber"] .mc-glow { background: radial-gradient(circle, rgba(245, 158, 11, 0.55) 0%, transparent 70%); }
+.mission-card:hover .mc-glow { opacity: 0.42; }
 
 .mc-header {
   display: flex;

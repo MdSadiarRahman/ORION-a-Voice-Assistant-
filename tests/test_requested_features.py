@@ -98,6 +98,32 @@ class TestVoiceTypingScope(unittest.TestCase):
         append_text.assert_called_once_with("send ")
         click_send.assert_not_called()
 
+    def test_dictated_car_request_ending_with_pathao_is_typed_verbatim_without_sending(self):
+        service = self._service()
+        with patch.object(DesktopAutomationHelper, "append_text") as append_text, \
+             patch.object(DesktopAutomationHelper, "click_send") as click_send:
+            service.process_results("আমার জন্য একটা গাড়ি পাঠাও")
+            service.process_results("আমাকে ৫০০ টাকা পাঠাও")
+            service.process_results("send me a car")
+
+        self.assertEqual(
+            [c.args[0] for c in append_text.call_args_list],
+            ["আমার জন্য একটা গাড়ি পাঠাও ", "আমাকে ৫০০ টাকা পাঠাও ", "send me a car "],
+        )
+        click_send.assert_not_called()
+
+    def test_explicit_control_send_and_punctuated_trailer_dispatches_send(self):
+        service = self._service()
+        with patch.object(DesktopAutomationHelper, "append_text") as append_text, \
+             patch.object(DesktopAutomationHelper, "click_send") as click_send:
+            service.process_results("মেসেজ পাঠাও")
+            self.assertEqual(click_send.call_count, 1)
+            append_text.assert_not_called()
+
+            service.process_results("আমি ৫ মিনিটে আসছি, মেসেজ পাঠাও")
+            append_text.assert_called_once_with("আমি ৫ মিনিটে আসছি")
+            self.assertEqual(click_send.call_count, 2)
+
     def test_stop_phrase_exits_typing_mode(self):
         service = self._service()
         service.process_results("টাইপিং বন্ধ")
@@ -292,6 +318,191 @@ class TestLocalDocumentAnswers(unittest.TestCase):
             # 3. Nonexistent explicit drive path fails honestly instead of returning wrong DOCS_DIR file
             missing_path = str(Path(temp_dir) / "does_not_exist_12345.pdf")
             self.assertIsNone(DocumentTaskRunner.resolve_document_path(missing_path))
+
+
+class TestChromeAndScrollFixes(unittest.TestCase):
+    def test_chrome_open_selects_google_chrome_over_chrome_remote_desktop(self):
+        from src.helpers.app_helper import AppHelper, AppInfo
+
+        fake_apps = [
+            AppInfo("Chrome", "chrome"),
+            AppInfo("Chrome Remote Desktop", r"shell:AppsFolder\Chrome._crx_cmkncekebbplodngbpllndjkfo"),
+            AppInfo("Google Chrome", r"shell:AppsFolder\Chrome"),
+        ]
+        launched = []
+
+        def _fake_launch(cmd):
+            launched.append(cmd)
+            if cmd == "chrome":
+                return False
+            return True
+
+        with patch.object(AppHelper, "get_all_installed_apps", return_value=fake_apps), \
+             patch("src.helpers.app_helper.AppPreferenceHelper.is_app_allowed", return_value=True), \
+             patch.object(AppHelper, "_launch_target", side_effect=_fake_launch):
+            reply = AppHelper.open_app("chrome")
+
+        self.assertEqual(reply, "Google Chrome ওপেন করা হচ্ছে")
+        self.assertEqual(launched, [r"shell:AppsFolder\Chrome"])
+
+        # Explicit Remote Desktop request still opens Chrome Remote Desktop
+        launched.clear()
+        with patch.object(AppHelper, "get_all_installed_apps", return_value=fake_apps), \
+             patch("src.helpers.app_helper.AppPreferenceHelper.is_app_allowed", return_value=True), \
+             patch.object(AppHelper, "_launch_target", side_effect=_fake_launch):
+            reply_remote = AppHelper.open_app("chrome remote desktop")
+
+        self.assertEqual(reply_remote, "chrome remote desktop ওপেন করা হচ্ছে")
+        self.assertEqual(launched, [r"shell:AppsFolder\Chrome._crx_cmkncekebbplodngbpllndjkfo"])
+
+    def test_scroll_parsing_routing_and_agent_execution(self):
+        from src.agent_service import AgentService
+        from src.command_processor import CommandProcessor
+        from src.helpers.workflow_utils import parse_scroll_command
+        from src.intelligence.fast_router import FastCommandRouter
+
+        for phrase in ("scroll up", "schrool up", "upore jau", "aktu upore jau", "উপরে যাও", "একটু উপরে উঠো"):
+            self.assertEqual(parse_scroll_command(phrase), "scroll_up", msg=phrase)
+            fast_res = FastCommandRouter.match(phrase)
+            self.assertIsNotNone(fast_res, msg=phrase)
+            self.assertEqual(fast_res.action, "scroll_up")
+
+        for phrase in ("scroll down", "scrol down", "niche jau", "aktu niche jau", "নিচে যাও", "একটু নিচে নামো"):
+            self.assertEqual(parse_scroll_command(phrase), "scroll_down", msg=phrase)
+            fast_res = FastCommandRouter.match(phrase)
+            self.assertIsNotNone(fast_res, msg=phrase)
+            self.assertEqual(fast_res.action, "scroll_down")
+
+        # Must NOT misclassify price ranges or English phrasal verbs as scroll
+        for non_scroll in ("what's up", "set up python", "write down notes", "৫০,০০০ টাকার নিচে ল্যাপটপ"):
+            self.assertIsNone(parse_scroll_command(non_scroll), msg=non_scroll)
+
+        service = AgentService.__new__(AgentService)
+        service.is_running = False
+        service.is_listening = False
+        service.is_speaking = False
+        service.is_typing_mode = False
+        service.is_waiting_for_search = False
+        service.search_target = ""
+        service._recent_spoken_phrases = []
+        service._last_tts_end_time = 0.0
+        service.on_state_change = None
+        service.tts = None
+        service.decision_engine = None
+        service.youtube_workflow = None
+        service.workflow_hub = None
+        service._notify_state = Mock()
+        service.speak = Mock()
+        service._get_workflow_hub().activate_channel_context("youtube", query="natok")
+
+        with patch.object(DesktopAutomationHelper, "scroll_down") as mock_dn, \
+             patch.object(DesktopAutomationHelper, "scroll_up") as mock_up:
+            service.process_results("niche jau")
+            mock_dn.assert_called_once()
+            self.assertIn("youtube", mock_dn.call_args.kwargs.get("target_titles", []))
+            self.assertEqual(service._get_workflow_hub().get_active_channel(), "youtube")
+
+            service.process_results("aktu upore jau")
+            mock_up.assert_called_once()
+            self.assertEqual(CommandProcessor.process_command("niche jau"), "নিচে যাওয়া হচ্ছে")
+
+    def test_win32_scroll_repositions_cursor_to_foreground_content_and_restores(self):
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        set_pos_calls = []
+
+        class _FakeUser32:
+            def GetForegroundWindow(self):
+                return 1001
+
+            def GetWindowTextLengthW(self, hwnd):
+                return len("Google Chrome")
+
+            def GetWindowTextW(self, hwnd, buf, n):
+                buf.value = "Google Chrome"
+
+            def GetWindowRect(self, hwnd, rect_ptr):
+                r = ctypes.cast(rect_ptr, ctypes.POINTER(wintypes.RECT)).contents
+                r.left, r.top, r.right, r.bottom = 100, 100, 1100, 900
+                return 1
+
+            def GetCursorPos(self, pt_ptr):
+                p = ctypes.cast(pt_ptr, ctypes.POINTER(wintypes.POINT)).contents
+                p.x, p.y = 300, 130  # Resting on top tab bar (< top + 110)
+                return 1
+
+            def WindowFromPoint(self, pt):
+                return 2002
+
+            def GetAncestor(self, hwnd, flag):
+                return 1001
+
+            def SetCursorPos(self, x, y):
+                set_pos_calls.append((x, y))
+                return 1
+
+            def SendInput(self, count, inputs, cb_size):
+                return 1
+
+        fake_user32 = _FakeUser32()
+        with patch("src.helpers.desktop_automation_helper.ctypes.windll", create=True) as mock_windll:
+            mock_windll.user32 = fake_user32
+            ok = DesktopAutomationHelper._scroll_vertical(-4)
+
+        self.assertTrue(ok)
+        self.assertEqual(set_pos_calls, [(600, 500), (300, 130)])
+
+
+class TestOptimizationAndFallbacks(unittest.TestCase):
+    def test_playwright_missing_youtube_opens_chrome_without_failure_prefix(self):
+        from src.intelligence.decision_engine import HybridDecisionEngine
+        from src.playwright_agent.playwright_controller import PlaywrightController
+        from src.playwright_agent.playwright_task_runner import PlaywrightTaskRunner
+
+        with patch("src.playwright_agent.playwright_controller.importlib.util.find_spec", return_value=None), \
+             patch("src.helpers.search_helper.SearchHelper.play_youtube_song", return_value=(
+                 False,
+                 "Kamariya",
+                 "ভিডিওর পেজ খোলা হয়েছে, কিন্তু browser-only mode-এ playback যাচাই করা যায়নি।",
+                 "https://www.youtube.com/watch?v=abcdefghijk",
+             )):
+            finished = []
+            th = PlaywrightTaskRunner.run_task("Play Kamariya song", on_finish=finished.append)
+            th.join(timeout=2)
+            self.assertEqual(finished, ["ইউটিউবে 'Kamariya' ক্রোমে ওপেন করা হয়েছে।"])
+
+            engine = HybridDecisionEngine()
+            _, reply = engine.process_query("Play Kamariya song")
+            self.assertEqual(reply, "ইউটিউবে 'Kamariya' ওপেন করা হয়েছে।")
+            self.assertFalse(engine.context.is_media_playing)
+            self.assertEqual(engine.context.active_app, "youtube")
+
+    def test_gemini_network_backoff_and_app_cache_ttl(self):
+        import urllib.error
+        from src.helpers.app_helper import AppHelper
+        from src.intelligence.gemini_client import GeminiClient
+
+        self.assertGreaterEqual(AppHelper._CACHE_TTL, 1800.0)
+
+        client = GeminiClient(api_key="dummy-test-key")
+        GeminiClient._net_backoff_until = 0.0
+        with patch.object(client, "_call_rest", side_effect=urllib.error.URLError("offline")) as mock_rest:
+            self.assertIsNone(client.generate_text("hello"))
+            self.assertEqual(mock_rest.call_count, 1)
+            # Subsequent call during backoff skips network immediately without hanging
+            self.assertIsNone(client.generate_text("hello again"))
+            self.assertEqual(mock_rest.call_count, 1)
+        GeminiClient._net_backoff_until = 0.0
+
+    def test_lazy_intelligence_init_avoids_circular_import(self):
+        import subprocess
+        import sys
+        res = subprocess.run(
+            [sys.executable, "-c", "from src.helpers.interactive_workflows import FeatureWorkflowHub; assert FeatureWorkflowHub"],
+            capture_output=True, text=True, timeout=15
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

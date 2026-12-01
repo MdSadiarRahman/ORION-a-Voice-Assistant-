@@ -3,9 +3,11 @@ VoiceMate Laptop Agent - Agent Service Module.
 Core background orchestrator managing continuous listening,
 state machine, watchdog, and action execution.
 """
+import os
 import time
 import re
 import threading
+import unicodedata
 from typing import Optional, Callable
 from src.command_processor import CommandProcessor
 from src.helpers.tts_helper import TtsHelper
@@ -14,6 +16,13 @@ from src.helpers.desktop_automation_helper import DesktopAutomationHelper
 from src.helpers.battery_helper import BatteryHelper
 from src.helpers.search_helper import SearchHelper
 from src.helpers.media_controller import MediaController
+from src.helpers.workflow_utils import (
+    is_assistant_status_echo,
+    is_search_prompt_cancellation,
+    is_standalone_command_barge_in,
+    normalize_digits_lower,
+    parse_scroll_command,
+)
 from src.browser_agent.browser_task_runner import BrowserTaskRunner
 from src.document_agent.document_task_runner import DocumentTaskRunner
 from src.docling_agent.docling_task_runner import DoclingTaskRunner
@@ -46,6 +55,7 @@ class AgentService:
         from src.helpers.interactive_workflows import FeatureWorkflowHub
         from src.helpers.youtube_workflow import YouTubeWorkflowManager
         self.decision_engine = HybridDecisionEngine()
+        CommandProcessor._decision_engine = self.decision_engine
         ctx_yt_state = getattr(getattr(self.decision_engine, "context", None), "youtube_state", None)
         self.youtube_workflow = YouTubeWorkflowManager(state=ctx_yt_state)
         self.workflow_hub = FeatureWorkflowHub(youtube_workflow=self.youtube_workflow)
@@ -79,33 +89,39 @@ class AgentService:
         if not text:
             return
         now = time.time()
-        self._recent_spoken_phrases.append((now, text.lower().strip()))
-        self._recent_spoken_phrases = [(t, p) for t, p in self._recent_spoken_phrases if now - t < 15.0]
+        norm_phrase = normalize_digits_lower(text)
+        self._recent_spoken_phrases.append((now, norm_phrase))
+        self._recent_spoken_phrases = [(t, p) for t, p in self._recent_spoken_phrases if now - t < 20.0]
 
     def _is_echo_of_assistant(self, spoken_text: str) -> bool:
         """
         Detects if recognized microphone text is an acoustic reflection of what the assistant just spoke.
-        Only checks while speaking or within 2.5s after TTS finishes so real follow-up commands are never dropped.
+        Uses NFC normalization + status-phrase guard + an 8s post-TTS comparison window to absorb STT round-trip delay.
         """
         if not spoken_text:
             return False
+
+        if is_assistant_status_echo(spoken_text):
+            return True
+
         now = time.time()
-        # Only treat as potential acoustic echo while speaking or immediately after TTS ends
-        if not self._check_is_speaking() and (now - self._last_tts_end_time > 2.5):
+        # Check within 8.0s after TTS finishes to absorb VAD trailing silence + cloud STT latency
+        if not self._check_is_speaking() and (now - self._last_tts_end_time > 8.0):
             return False
 
-        spoken_clean = spoken_text.lower().strip()
+        spoken_clean = normalize_digits_lower(spoken_text)
         spoken_words = set(re.findall(r'[\w\u0980-\u09FF]+', spoken_clean))
 
-        for t, phrase in self._recent_spoken_phrases:
-            if now - t > 15.0:
+        for t, raw_phrase in self._recent_spoken_phrases:
+            if now - t > 20.0:
                 continue
-            if len(spoken_clean) >= 8 and (spoken_clean in phrase or phrase in spoken_clean):
+            phrase = normalize_digits_lower(raw_phrase)
+            if len(spoken_words) >= 2 and len(spoken_clean) >= 12 and (spoken_clean in phrase or phrase in spoken_clean):
                 return True
             phrase_words = set(re.findall(r'[\w\u0980-\u09FF]+', phrase))
-            if len(spoken_words) >= 3 and phrase_words:
+            if len(spoken_words) >= 2 and phrase_words:
                 common = spoken_words & phrase_words
-                if len(common) / len(spoken_words) >= 0.8:
+                if len(common) / len(spoken_words) >= 0.72:
                     return True
         return False
 
@@ -140,6 +156,11 @@ class AgentService:
         
         # Start microphone speech recognizer
         self.recognizer.start_listening()
+        try:
+            from src.helpers.app_helper import AppHelper
+            AppHelper.warm_cache_async()
+        except Exception:
+            pass
         self._notify_state("অ্যাসিস্ট্যান্ট সক্রিয় করা হয়েছে")
 
     def stop(self):
@@ -252,26 +273,42 @@ class AgentService:
                 self.speak("টাইপিং মোড বন্ধ করা হয়েছে।", start_listening_after=True)
                 return
 
-            if spoken_lower in ["পাঠাও", "মেসেজ পাঠাও"]:
+            from src.intelligence.pragmatic_send_classifier import classify_send_utterance
+
+            cls_res = classify_send_utterance(spoken_text, allow_bare_send_word=False)
+            if cls_res.mode == "control_send":
                 DesktopAutomationHelper.click_send()
                 self.speak("মেসেজ পাঠানো হয়েছে", start_listening_after=True)
                 return
+            elif cls_res.mode == "dictate_and_send":
+                if cls_res.content:
+                    DesktopAutomationHelper.append_text(cls_res.content)
+                    time.sleep(0.05)
+                DesktopAutomationHelper.click_send()
+                self.speak("মেসেজটি লিখে পাঠানো হয়েছে।", start_listening_after=True)
+                return
             else:
-                should_send = spoken_lower.endswith(" পাঠাও")
                 text_to_type = spoken_text.strip()
-                if should_send:
-                    text_to_type = re.sub(r"\s+পাঠাও$", "", text_to_type, flags=re.IGNORECASE).strip()
                 if text_to_type:
-                    DesktopAutomationHelper.append_text(text_to_type if should_send else f"{text_to_type} ")
-                if should_send:
-                    DesktopAutomationHelper.click_send()
-                    self.speak("পাঠানো হয়েছে", start_listening_after=True)
+                    DesktopAutomationHelper.append_text(f"{text_to_type} ")
                 return
 
         # ২. সার্চ কুয়েরি উত্তরের অপেক্ষায় থাকলে
         if self.is_waiting_for_search:
-            self.handle_search_query(spoken_text)
-            return
+            if is_search_prompt_cancellation(spoken_text):
+                self.is_waiting_for_search = False
+                self.search_target = ""
+                msg = "ঠিক আছে, সার্চ বাতিল করা হয়েছে। বলুন এখন কী করতে পারি?"
+                self._notify_state(msg)
+                self.speak(msg, start_listening_after=True)
+                return
+            hub = self._get_workflow_hub()
+            if hub.detect_stateless_workflow(spoken_text) is not None or is_standalone_command_barge_in(spoken_text):
+                self.is_waiting_for_search = False
+                self.search_target = ""
+            else:
+                self.handle_search_query(spoken_text)
+                return
 
         # ২ক. মাইক্রোফোন নয়েজ ক্যালিব্রেশন কমান্ড
         recalib_kws = [
@@ -287,8 +324,46 @@ class AgentService:
             self.speak(msg, start_listening_after=True)
             return
 
-        # ২খ. সক্রিয় সিস্টেমেটিক ওয়ার্কফ্লো ফলো-আপ (YouTube, Google Search, WhatsApp, Telegram)
+        # ২খ. সক্রিয় সিস্টেমেটিক ওয়ার্কফ্লো ও স্ক্রল নেভিগেশন
         workflow_hub = self._get_workflow_hub()
+        scroll_cmd = parse_scroll_command(spoken_text)
+        if scroll_cmd is not None:
+            ctx = getattr(getattr(self, "decision_engine", None), "context", None)
+            active_ch = workflow_hub.get_active_channel()
+            active_app = (getattr(ctx, "active_app", None) or "").lower()
+            if active_ch == "workspace":
+                ws_state = workflow_hub.workspace.state
+                if ws_state.mode == "explorer":
+                    cur_name = os.path.basename(ws_state.current_dir.rstrip("\\/")) if ws_state.current_dir and ws_state.current_dir != "THIS_PC" else ""
+                    target_titles = [t for t in (cur_name.lower(), "file explorer", "this pc", "explorer") if t]
+                elif ws_state.active_browser == "edge":
+                    target_titles = ["microsoft edge", "edge"]
+                elif ws_state.active_browser == "firefox":
+                    target_titles = ["mozilla firefox", "firefox"]
+                elif ws_state.active_browser == "brave":
+                    target_titles = ["brave"]
+                else:
+                    target_titles = ["google chrome", "chrome", "microsoft edge", "mozilla firefox", "brave"]
+            elif active_ch in {"youtube", "google", "gmail"} or any(
+                w in active_app for w in ("youtube", "google", "gmail", "chrome")
+            ):
+                target_titles = ["youtube", "gmail", "google chrome", "chrome"]
+            elif active_ch in {"whatsapp", "telegram"}:
+                target_titles = [active_ch, "google chrome", "chrome"]
+            elif "explorer" in active_app:
+                target_titles = ["file explorer", "this pc", "explorer"]
+            elif "edge" in active_app:
+                target_titles = ["microsoft edge", "edge"]
+            elif "firefox" in active_app:
+                target_titles = ["mozilla firefox", "firefox"]
+            else:
+                target_titles = ["google chrome", "chrome", "microsoft edge", "mozilla firefox", "brave", "file explorer"]
+
+            msg = DesktopAutomationHelper.execute_vertical_navigation(scroll_cmd, target_titles=target_titles) or "উপরে যাওয়া হচ্ছে"
+            self._notify_state(msg)
+            self.speak(msg, start_listening_after=True)
+            return
+
         if workflow_hub.get_active_channel() is not None:
             wf_followup = workflow_hub.execute_command(spoken_text, allow_stateless=False)
             if wf_followup and wf_followup.get("handled"):
@@ -297,8 +372,12 @@ class AgentService:
 
         # ৩. কমান্ড ও ন্যাচারাল ল্যাঙ্গুয়েজ প্রসেসিং (Autonomous Decision Pipeline)
         response = CommandProcessor.process_command(spoken_text)
+        if not response:
+            return
 
         if response.startswith(("ACTION_YOUTUBE_WORKFLOW|", "ACTION_WORKFLOW|")):
+            self.is_waiting_for_search = False
+            self.search_target = ""
             wf_cmd = response.split("|", 1)[1].strip() or spoken_text
             wf_result = workflow_hub.execute_command(wf_cmd, allow_stateless=True)
             if wf_result and wf_result.get("handled"):
@@ -403,6 +482,8 @@ class AgentService:
                 self._notify_state(msg)
 
             def on_pw_finish(result_msg: str):
+                if "ক্রোমে ওপেন করা হয়েছে" in (result_msg or "") or "ইউটিউবে" in (result_msg or ""):
+                    self._get_workflow_hub().activate_channel_context("youtube")
                 self._notify_state(result_msg)
                 summary = result_msg.split("\n")[0]
                 self.speak(summary, start_listening_after=True)
@@ -474,17 +555,44 @@ class AgentService:
             return
 
         if response != "UNKNOWN_COMMAND":
+            self.is_waiting_for_search = False
+            self.search_target = ""
+            ctx = getattr(getattr(self, "decision_engine", None), "context", None)
+            if ctx is not None and hasattr(ctx, "clear_awaiting_slot"):
+                ctx.clear_awaiting_slot()
+
             if response.startswith("ইউটিউবে ") and not response.startswith("ইউটিউব থেকে"):
-                self._get_workflow_hub().activate_channel_context("youtube")
+                yt_match = re.match(r"^ইউটিউবে\s+(.+?)\s+সার্চ করা হচ্ছে$", response)
+                yt_q = yt_match.group(1).strip() if yt_match else ""
+                self._get_workflow_hub().activate_channel_context("youtube", query=yt_q)
             elif response.startswith("গুগলে ") and not response.startswith("গুগল থেকে"):
-                self._get_workflow_hub().activate_channel_context("google")
+                gg_match = re.match(r"^গুগলে\s+(.+?)\s+সার্চ করা হচ্ছে$", response)
+                gg_q = gg_match.group(1).strip() if gg_match else ""
+                self._get_workflow_hub().activate_channel_context("google", query=gg_q)
+            elif response.endswith("ওপেন করা হচ্ছে"):
+                self._get_workflow_hub().reset()
+                if ctx is not None and hasattr(ctx, "clear_stale_search_context"):
+                    ctx.clear_stale_search_context()
+                if ctx is not None and hasattr(ctx, "set_active_app") and (
+                    "chrome" in response.lower() or "ক্রোম" in response.lower()
+                ):
+                    ctx.set_active_app("chrome")
             self._notify_state(response)
             self.speak(response, start_listening_after=True)
             return
         else:
-            # Try HybridDecisionEngine (python_rules first, then Ollama, then Gemini)
+            # Try HybridDecisionEngine (python_rules first, then Ollama, then Gemini),
+            # skipping duplicate retry if CommandProcessor already queried the exact same engine
             try:
-                res_intent, res_reply = self.decision_engine.process_query(spoken_text)
+                already_failed = (
+                    getattr(CommandProcessor, "_decision_engine", None) is self.decision_engine
+                    and getattr(CommandProcessor, "_last_unhandled_query", None) == spoken_text.strip()
+                )
+                if already_failed:
+                    CommandProcessor._last_unhandled_query = None
+                    res_intent, res_reply = None, ""
+                else:
+                    res_intent, res_reply = self.decision_engine.process_query(spoken_text)
                 if res_intent and getattr(res_intent, "source", "") == "python_rules":
                     # Execute the actual tool action from ToolRegistry result
                     action = getattr(res_intent, "action", "")
@@ -506,22 +614,28 @@ class AgentService:
                     else:
                         reply = res_reply
                     if reply:
+                        self._notify_state(reply)
                         self.speak(reply, start_listening_after=True)
                         return
                 if res_reply:
+                    self._notify_state(res_reply)
                     self.speak(res_reply, start_listening_after=True)
                     return
             except Exception:
                 pass
-            self.speak("দুঃখিত, আমি আপনার কথা বুঝতে পারিনি। অনুগ্রহ করে আবার বলুন।", start_listening_after=True)
+            fallback_msg = "দুঃখিত, আমি আপনার কথা বুঝতে পারিনি। অনুগ্রহ করে আবার বলুন।"
+            self._notify_state(fallback_msg)
+            self.speak(fallback_msg, start_listening_after=True)
             return
 
     def _get_youtube_workflow(self):
         """Lazily provides a YouTubeWorkflowManager even when __init__ is bypassed in tests."""
         wf = getattr(self, "youtube_workflow", None)
         if wf is None:
-            from src.helpers.youtube_workflow import YouTubeWorkflowManager
+            from src.helpers.youtube_workflow import YouTubeWorkflowManager, YouTubeWorkflowState
             ctx_yt_state = getattr(getattr(getattr(self, "decision_engine", None), "context", None), "youtube_state", None)
+            if not isinstance(ctx_yt_state, YouTubeWorkflowState):
+                ctx_yt_state = None
             wf = YouTubeWorkflowManager(state=ctx_yt_state)
             self.youtube_workflow = wf
         return wf
@@ -537,17 +651,32 @@ class AgentService:
 
     def _deliver_workflow_result(self, result: dict):
         """Updates UI state, syncs ContextManager, and speaks the workflow response."""
+        self.is_waiting_for_search = False
+        self.search_target = ""
         reply = result.get("reply", "ওয়ার্কফ্লো সম্পন্ন হয়েছে।")
         hub = self._get_workflow_hub()
         channel = result.get("channel") or hub.get_active_channel()
+        action = result.get("action", "")
         ctx = getattr(getattr(self, "decision_engine", None), "context", None)
         if ctx is not None:
+            if action in {
+                "open_chrome_youtube", "open_google", "open_gmail", "open_channel",
+                "open_this_pc", "open_drive", "open_special_folder", "open_browser", "open_platform",
+                "exit_youtube", "exit_google", "exit_gmail", "exit_workspace",
+            } and hasattr(ctx, "clear_stale_search_context"):
+                ctx.clear_stale_search_context()
             if channel == "youtube" and hasattr(ctx, "set_youtube_results") and result.get("results"):
                 ctx.set_youtube_results(result.get("query", ""), result["results"])
+            elif channel == "workspace" and hasattr(ctx, "set_active_app"):
+                ws_state = hub.workspace.state
+                app_tag = "explorer" if ws_state.mode == "explorer" else (ws_state.active_browser or "chrome")
+                ctx.set_active_app(app_tag)
             elif channel and hasattr(ctx, "set_active_app"):
                 ctx.set_active_app(channel)
+            elif not channel and hasattr(ctx, "active_app"):
+                ctx.active_app = None
         self._notify_state(reply)
-        spoken_summary = re.split(r"(?<=[.!?।])\s|\n", reply, maxsplit=1)[0]
+        spoken_summary = reply if result.get("awaiting_input") else re.split(r"(?<=[.!?।])\s|\n", reply, maxsplit=1)[0]
         self.speak(spoken_summary, start_listening_after=True)
 
     _deliver_youtube_workflow_result = _deliver_workflow_result

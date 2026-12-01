@@ -20,14 +20,21 @@ from src.helpers.search_helper import SearchHelper
 from src.helpers.sms_helper import SmsHelper
 from src.helpers.web_research_helper import WebResearchHelper
 from src.helpers.workflow_utils import (
+    OPEN_ACTION_VERBS,
     extract_ordinal_index,
+    has_gmail_mention,
+    has_google_mention,
+    has_youtube_mention,
     is_affirmative,
+    is_assistant_status_echo,
     is_negative,
     normalize_digits_lower,
     select_ranked_item,
     strip_fillers,
 )
+from src.helpers.gmail_workflow import GmailWorkflow
 from src.helpers.youtube_workflow import YouTubeWorkflowManager
+from src.helpers.dynamic_workspace_workflow import DynamicNavigationHelper, DynamicWorkspaceWorkflow
 
 
 _GLOBAL_BARGE_IN_GUARDS = (
@@ -89,13 +96,20 @@ class GoogleSearchWorkflow:
 
         norm = normalize_digits_lower(text)
 
-        # Keep Gmail/Drive/Maps separate from Google Search workflow
-        if any(w in norm for w in ("gmail", "জিমেইল", "google mail", "maps", "ম্যাপ", "drive", "ড্রাইভ")):
+        # Keep Gmail/Drive/Maps/YouTube/WhatsApp/Telegram separate from Google Search workflow
+        if any(
+            w in norm
+            for w in (
+                "gmail", "জিমেইল", "google mail", "maps", "ম্যাপ", "drive", "ড্রাইভ",
+                "whatsapp", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ", "telegram", "টেলিগ্রাম",
+            )
+        ):
             return None
-        if not any(w in norm for w in ("google", "গুগল")) and any(g in norm for g in _GLOBAL_BARGE_IN_GUARDS):
+        has_google = has_google_mention(norm)
+        if not has_google and has_youtube_mention(norm):
             return None
-
-        has_google = any(w in norm for w in ("google", "গুগল"))
+        if not has_google and any(g in norm for g in _GLOBAL_BARGE_IN_GUARDS):
+            return None
         has_search_bar = any(
             w in norm for w in ("search bar", "search box", "সার্চ বার", "সার্চবার", "সার্চ বক্স", "সার্চবারে")
         )
@@ -227,7 +241,7 @@ class GoogleSearchWorkflow:
                 return {"action": "focus_search_bar"}
 
         # 9. Enter Chrome Google workflow explicitly
-        open_verbs = ("খোলো", "খুলো", "খুলে দাও", "ওপেন", "open", "চালু", "যাও", "নিয়ে যাও", "নিয়ে যাও", "go to", "kholo", "jao", "chalu")
+        open_verbs = OPEN_ACTION_VERBS
         if has_google and any(v in norm for v in open_verbs) and not any(s in norm for s in ("সার্চ", "search", "খুঁজো")):
             leftover = strip_fillers(
                 text,
@@ -266,8 +280,10 @@ class GoogleSearchWorkflow:
         self.state.last_updated = time.time()
 
         if action == "open_google":
+            self.state.reset()
             opened = bool(webbrowser.open("https://www.google.com"))
-            self.state.active = True
+            self.state.active = opened
+            self.state.last_updated = time.time()
             return {
                 "handled": True,
                 "channel": "google",
@@ -477,13 +493,14 @@ class GoogleSearchWorkflow:
 class MessagingWorkflowState:
     channel: str  # "whatsapp" | "telegram"
     active: bool = False
-    awaiting_slot: str = ""  # "", "disambiguation", "recipient", "message", "confirm_send"
+    awaiting_slot: str = ""  # "", "disambiguation", "recipient", "message", "confirm_send", "ambiguous_send"
     search_query: str = ""
     recipient_name: str = ""
     recipient_phone: str = ""
     recipient_username: str = ""
     disambiguation_candidates: List[Dict[str, str]] = field(default_factory=list)
     draft_message: str = ""
+    pending_content_candidate: str = ""
     last_updated: float = 0.0
 
     def reset(self) -> None:
@@ -495,6 +512,7 @@ class MessagingWorkflowState:
         self.recipient_username = ""
         self.disambiguation_candidates = []
         self.draft_message = ""
+        self.pending_content_candidate = ""
         self.last_updated = 0.0
 
 
@@ -544,7 +562,7 @@ class MessagingWorkflow:
         for ch, meta in self._CHANNEL_META.items():
             if ch != self.channel and any(a in norm for a in meta["aliases"]):
                 return True
-        return any(w in norm for w in ("youtube", "ইউটিউব", "google", "গুগল"))
+        return has_youtube_mention(norm) or has_google_mention(norm) or has_gmail_mention(norm)
 
     def parse_command(
         self, raw_text: str, is_active: Optional[bool] = None
@@ -590,10 +608,32 @@ class MessagingWorkflow:
         if active and self.state.awaiting_slot == "disambiguation" and not has_ch:
             return {"action": "resolve_disambiguation", "text": text}
 
-        if active and self.state.awaiting_slot == "confirm_send":
-            if is_affirmative(text) or any(w in norm for w in ("এখন পাঠাও", "পাঠিয়ে দাও", "পাঠিয়ে দাও")):
-                return {"action": "confirm_send"}
+        if active and self.state.awaiting_slot == "ambiguous_send":
+            from src.intelligence.pragmatic_send_classifier import classify_send_utterance
+
             if is_negative(text):
+                return {"action": "cancel_draft"}
+            if any(w in norm for w in ("যোগ", "সাথে", "append", "add")):
+                return {"action": "resolve_ambiguous_append"}
+            if any(w in norm for w in ("বদল", "নতুন", "সেট", "হ্যাঁ নতুন", "replace", "set new", "use new")):
+                return {"action": "resolve_ambiguous_replace"}
+            cls_amb = classify_send_utterance(text, allow_bare_send_word=True)
+            if cls_amb.mode in ("control_send", "control_confirm") or "আগেরটা" in norm or "previous" in norm:
+                self.state.pending_content_candidate = ""
+                return {"action": "confirm_send"}
+            # User spoke yet another full sentence -> ask again safely without accidental send
+            return {"action": "disambiguate_send_vs_content", "text": text}
+
+        if active and self.state.awaiting_slot == "confirm_send":
+            from src.intelligence.pragmatic_send_classifier import (
+                classify_send_utterance,
+                looks_like_content_request_with_send,
+            )
+
+            cls_res = classify_send_utterance(text, allow_bare_send_word=True)
+            if cls_res.mode in ("control_send", "control_confirm"):
+                return {"action": "confirm_send"}
+            if cls_res.mode == "cancel" or is_negative(text):
                 return {"action": "cancel_draft"}
             # Replace draft inline: "এটা মুছে ... লেখো"
             rep = self._extract_replace_text(text)
@@ -606,6 +646,8 @@ class MessagingWorkflow:
                 extra = strip_fillers(add_match.group(1), ["যোগ করো", "লিখো", "লেখো", "দাও"])
                 if extra:
                     return {"action": "append_draft", "text": extra}
+            if self.state.draft_message and looks_like_content_request_with_send(text) and not has_ch:
+                return {"action": "disambiguate_send_vs_content", "text": text}
 
         # 3. Search bar clear / replace inside WhatsApp or Telegram
         has_search_bar = any(w in norm for w in ("search bar", "সার্চ বার", "সার্চবার", "সার্চ বক্স", "সার্চ"))
@@ -653,7 +695,21 @@ class MessagingWorkflow:
 
         # 8. Compose / start messaging flow ("হোয়াটসঅ্যাপে আব্বুকে মেসেজ পাঠাও ...")
         if (has_ch or active) and has_msg_intent:
+            from src.intelligence.pragmatic_send_classifier import looks_like_content_request_with_send
+
             recipient, msg_body = self._extract_recipient_and_message(text)
+            if (
+                active
+                and not has_ch
+                and not recipient
+                and not msg_body
+                and looks_like_content_request_with_send(text)
+            ):
+                return {"action": "capture_content_draft", "text": text}
+            if active and not has_ch and looks_like_content_request_with_send(text) and not any(
+                k in norm for k in ("মেসেজ", "message", "sms", "এসএমএস", "বলো", "লিখো", "লেখো")
+            ) and not recipient:
+                return {"action": "capture_content_draft", "text": text}
             return {
                 "action": "compose_message",
                 "recipient": recipient,
@@ -661,7 +717,7 @@ class MessagingWorkflow:
             }
 
         # 9. Explicit Enter / Open channel
-        open_verbs = ("খোলো", "খুলো", "খুলে দাও", "ওপেন", "open", "চালু", "যাও", "নিয়ে যাও", "নিয়ে যাও", "go to", "kholo", "jao", "chalu")
+        open_verbs = OPEN_ACTION_VERBS
         if has_ch and (any(v in norm for v in open_verbs) or norm in self._CHANNEL_META[self.channel]["aliases"]):
             return {"action": "open_channel"}
 
@@ -720,8 +776,21 @@ class MessagingWorkflow:
         )
         if bn_split:
             rec = bn_split.group(1).strip()
-            msg = strip_fillers(bn_split.group(2), ["যে", "বলবা", "লিখবা", "পাঠাও"])
+            msg_raw = (bn_split.group(2) or "").strip(" ,.|:-")
+            # Strip only leading complementizers ("যে", "বলবা", "লিখবা") without corrupting trailing verbs like "পাঠাও" inside message content!
+            msg = re.sub(r"^(?:যে|বলে|বলবা|লিখবা)\s+", "", msg_raw, flags=re.IGNORECASE).strip(" ,.|:-")
             return rec, msg
+
+        # Pattern 1b: "<recipient> কে <content ending with send>" (e.g., "করিমকে আমার জন্য একটা গাড়ি পাঠাও")
+        from src.intelligence.pragmatic_send_classifier import looks_like_content_request_with_send
+
+        if looks_like_content_request_with_send(cleaned):
+            rec_match = re.match(r"^([^\s]+(?:\s+[^\s]+)?)\s*কে\s+(.+)$", cleaned)
+            if rec_match and rec_match.group(1).strip().lower() not in {
+                "আমা", "আমাদের", "তোমা", "তোমাদের", "আপনা", "আপনাদের", "তা", "তাদের", "ও", "ওদের", "যাকে", "কাকে",
+            }:
+                return rec_match.group(1).strip(), rec_match.group(2).strip()
+            return "", ""
 
         # Pattern 2: "মেসেজ পাঠাও <recipient> <msg>" or "send message to <recipient> saying <msg>"
         en_split = re.match(
@@ -832,6 +901,7 @@ class MessagingWorkflow:
 
         sent_text = msg
         self.state.draft_message = ""
+        self.state.pending_content_candidate = ""
         self.state.awaiting_slot = ""
         return {
             "handled": True,
@@ -1071,6 +1141,7 @@ class MessagingWorkflow:
 
         if action == "cancel_draft":
             self.state.draft_message = ""
+            self.state.pending_content_candidate = ""
             self.state.awaiting_slot = ""
             return {
                 "handled": True,
@@ -1078,6 +1149,62 @@ class MessagingWorkflow:
                 "action": action,
                 "success": True,
                 "reply": f"{self.bn_name} মেসেজ পাঠানো বাতিল করা হয়েছে।",
+            }
+
+        if action == "disambiguate_send_vs_content":
+            cand = parsed["text"].strip()
+            self.state.pending_content_candidate = cand
+            self.state.awaiting_slot = "ambiguous_send"
+            return {
+                "handled": True,
+                "channel": self.channel,
+                "action": action,
+                "success": True,
+                "reply": (
+                    f"সতর্কতা — আপনি কি আগের খসড়া (\"{self.state.draft_message}\") পাঠাতে চান, "
+                    f"নাকি \"{cand}\" নতুন মেসেজ হিসেবে লিখতে চান?\n"
+                    "• নতুনটা মেসেজ বানাতে 'বদলে দাও' বলুন\n"
+                    "• আগের সাথে যোগ করতে 'যোগ করো' বলুন\n"
+                    "• আগের খসড়াটিই পাঠাতে 'মেসেজ পাঠাও' বা 'হ্যাঁ' বলুন।"
+                ),
+            }
+
+        if action == "resolve_ambiguous_replace":
+            cand = (self.state.pending_content_candidate or "").strip()
+            self.state.pending_content_candidate = ""
+            if cand:
+                self.state.draft_message = cand
+            return {
+                "handled": True,
+                "channel": self.channel,
+                "action": "replace_draft",
+                "success": True,
+                "reply": self._present_confirmation_or_next_slot(),
+            }
+
+        if action == "resolve_ambiguous_append":
+            cand = (self.state.pending_content_candidate or "").strip()
+            self.state.pending_content_candidate = ""
+            if cand:
+                self.state.draft_message = f"{self.state.draft_message} {cand}".strip()
+            return {
+                "handled": True,
+                "channel": self.channel,
+                "action": "append_draft",
+                "success": True,
+                "reply": self._present_confirmation_or_next_slot(),
+            }
+
+        if action == "capture_content_draft":
+            self.state.active = True
+            self.state.pending_content_candidate = ""
+            self.state.draft_message = parsed["text"].strip()
+            return {
+                "handled": True,
+                "channel": self.channel,
+                "action": action,
+                "success": True,
+                "reply": self._present_confirmation_or_next_slot(),
             }
 
         if action == "confirm_send":
@@ -1105,29 +1232,39 @@ class MessagingWorkflow:
 
 class FeatureWorkflowHub:
     """
-    Coordinates stateful multi-turn workflows across YouTube, Google Search,
+    Coordinates stateful multi-turn workflows across YouTube, Gmail, Google Search,
     WhatsApp, and Telegram with smooth context switching and zero overlap.
     """
 
     def __init__(self, youtube_workflow: Optional[YouTubeWorkflowManager] = None):
         self.youtube = youtube_workflow or YouTubeWorkflowManager()
+        self.gmail = GmailWorkflow()
         self.google = GoogleSearchWorkflow()
         self.whatsapp = MessagingWorkflow("whatsapp")
         self.telegram = MessagingWorkflow("telegram")
+        self.workspace = DynamicWorkspaceWorkflow()
         self.active_channel: Optional[str] = None
 
     def _workflows(self) -> Dict[str, Any]:
         return {
             "youtube": self.youtube,
+            "gmail": self.gmail,
             "google": self.google,
             "whatsapp": self.whatsapp,
             "telegram": self.telegram,
+            "workspace": self.workspace,
         }
 
     def get_active_channel(self) -> Optional[str]:
         if self.youtube.is_active:
             return "youtube"
-        for ch, wf in (("google", self.google), ("whatsapp", self.whatsapp), ("telegram", self.telegram)):
+        for ch, wf in (
+            ("gmail", self.gmail),
+            ("google", self.google),
+            ("whatsapp", self.whatsapp),
+            ("telegram", self.telegram),
+            ("workspace", self.workspace),
+        ):
             if wf.is_active:
                 return ch
         return self.active_channel
@@ -1141,7 +1278,7 @@ class FeatureWorkflowHub:
         self.active_channel = target_channel
         for ch, wf in self._workflows().items():
             if ch != target_channel:
-                wf.state.active = False
+                wf.reset()
 
     def activate_channel_context(
         self, channel: str, query: str = "", results: Optional[List[Dict[str, str]]] = None
@@ -1150,33 +1287,46 @@ class FeatureWorkflowHub:
         self._activate_only(channel)
         if channel == "youtube":
             self.youtube.state.active = True
+            self.youtube.state.awaiting_query = False
             if query:
                 self.youtube.state.last_query = query
                 self.youtube.state.last_search_bar_text = query
-            if results:
+                self.youtube.state.last_results = list(results) if results is not None else []
+            elif results:
                 self.youtube.state.last_results = list(results)
         elif channel == "google":
             self.google.state.active = True
             if query:
                 self.google.state.last_query = query
                 self.google.state.last_search_bar_text = query
-            if results:
+                self.google.state.last_results = list(results) if results is not None else []
+            elif results:
                 self.google.state.last_results = list(results)
         elif channel in ("whatsapp", "telegram"):
             wf = self.whatsapp if channel == "whatsapp" else self.telegram
             wf.state.active = True
+        elif channel == "gmail":
+            self.gmail.state.active = True
+        elif channel == "workspace":
+            self.workspace.state.active = True
 
     @classmethod
     def detect_stateless_workflow(cls, raw_text: str) -> Optional[str]:
         """Determines whether a standalone command should enter a systematic workflow."""
+        if is_assistant_status_echo(raw_text):
+            return None
         if YouTubeWorkflowManager.parse_command(raw_text, is_active=False) is not None:
             return "youtube"
+        if GmailWorkflow().parse_command(raw_text, is_active=False) is not None:
+            return "gmail"
         if GoogleSearchWorkflow.parse_command(raw_text, is_active=False) is not None:
             return "google"
         if MessagingWorkflow("whatsapp").parse_command(raw_text, is_active=False) is not None:
             return "whatsapp"
         if MessagingWorkflow("telegram").parse_command(raw_text, is_active=False) is not None:
             return "telegram"
+        if DynamicWorkspaceWorkflow.parse_command(raw_text, is_active=False) is not None:
+            return "workspace"
         return None
 
     def execute_command(
@@ -1189,20 +1339,63 @@ class FeatureWorkflowHub:
         3. Stateless workflow entry trigger (when allow_stateless=True)
         """
         norm = normalize_digits_lower(raw_text)
+        if is_assistant_status_echo(raw_text):
+            return None
+
+        workflows = self._workflows()
+        current_active = self.get_active_channel()
 
         # Prioritize explicit channel switch if another workflow was active
-        explicit_order = []
-        if any(w in norm for w in ("youtube", "ইউটিউব")):
+        explicit_order: List[str] = []
+        has_explicit_other_browser = (
+            DynamicNavigationHelper.resolve_browser_from_text(norm) in {"edge", "firefox", "brave"}
+        )
+        has_explicit_nav_override = (
+            has_explicit_other_browser
+            or any(
+                w in norm
+                for w in (
+                    "tab e jao", "window e jao", "ট্যাবে যাও", "উইন্ডোতে যাও",
+                    "this pc", "দিস পিসি", "my computer", "মাই কম্পিউটার",
+                    "kon kon window khola", "কি কি উইন্ডো খোলা", "কী কী উইন্ডো খোলা",
+                )
+            )
+            or bool(DynamicWorkspaceWorkflow._extract_drive_letter(norm))
+            or bool(DynamicWorkspaceWorkflow._extract_special_folder_key(norm))
+        )
+        if has_explicit_nav_override:
+            explicit_order.append("workspace")
+
+        if has_youtube_mention(norm):
             explicit_order.append("youtube")
-        if any(w in norm for w in ("google", "গুগল")) and not any(w in norm for w in ("gmail", "জিমেইল")):
+        if has_gmail_mention(norm):
+            explicit_order.append("gmail")
+        if has_google_mention(norm):
             explicit_order.append("google")
         if any(w in norm for w in ("whatsapp", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ")):
             explicit_order.append("whatsapp")
         if any(w in norm for w in ("telegram", "টেলিগ্রাম")):
             explicit_order.append("telegram")
 
-        workflows = self._workflows()
-        current_active = self.get_active_channel()
+        if "workspace" not in explicit_order:
+            ws_stateless = DynamicWorkspaceWorkflow.parse_command(raw_text, is_active=False)
+            if ws_stateless:
+                ws_act = ws_stateless.get("action")
+                ws_ctrl = ws_stateless.get("control")
+                keep_current_for_tab_or_title = (
+                    current_active in {"google", "youtube"}
+                    and (
+                        (ws_act == "browser_control" and ws_ctrl in {"new_tab", "refresh"} and not ws_stateless.get("browser"))
+                        or ws_act == "open_by_title"
+                    )
+                )
+                if not keep_current_for_tab_or_title and ws_act in {
+                    "open_platform", "platform_search", "open_browser", "browser_web_search",
+                    "open_local_entry", "explorer_parent", "list_windows", "switch_window",
+                    "browser_control", "address_bar_go", "open_this_pc", "open_drive",
+                    "open_special_folder", "open_by_title",
+                }:
+                    explicit_order.append("workspace")
 
         for ch in explicit_order:
             wf = workflows[ch]
@@ -1223,9 +1416,13 @@ class FeatureWorkflowHub:
                 if not wf.is_active:
                     self.active_channel = None
                 return res
+            if hasattr(wf.state, "awaiting_query") and wf.state.awaiting_query:
+                wf.state.awaiting_query = False
+            if hasattr(wf.state, "awaiting_slot") and wf.state.awaiting_slot == "confirm_compose":
+                wf.state.awaiting_slot = ""
 
         if allow_stateless:
-            for ch in ("youtube", "google", "whatsapp", "telegram"):
+            for ch in ("youtube", "gmail", "google", "whatsapp", "telegram", "workspace"):
                 wf = workflows[ch]
                 res = wf.execute_command(raw_text, is_active=False)
                 if res and res.get("handled"):

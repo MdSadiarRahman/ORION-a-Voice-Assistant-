@@ -3,10 +3,11 @@ VoiceMate Laptop Agent - App Helper Module.
 Scans and launches installed desktop applications, Windows system shortcuts,
 and common tools on the laptop.
 """
-import os
 import json
+import os
 import shutil
 import subprocess
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -71,6 +72,13 @@ class AppHelper:
 
     # Bengali / Banglish aliases -> canonical English app name for installed app matching
     APP_ALIASES = {
+        "chrome": "google chrome",
+        "google chrome": "google chrome",
+        "chrome browser": "google chrome",
+        "ক্রোম": "google chrome",
+        "গুগল ক্রোম": "google chrome",
+        "browser": "google chrome",
+        "ব্রাউজার": "google chrome",
         "হোয়াটসঅ্যাপ": "whatsapp",
         "হোয়াটসঅ্যাপ": "whatsapp",
         "জিমেইল": "gmail",
@@ -120,7 +128,21 @@ class AppHelper:
 
     _apps_cache: List[AppInfo] = []
     _apps_cache_time: float = 0.0
-    _CACHE_TTL: float = 120.0
+    _CACHE_TTL: float = 1800.0
+    _cache_lock = threading.Lock()
+    _warm_started: bool = False
+
+    @classmethod
+    def warm_cache_async(cls) -> None:
+        """Pre-warms the installed Windows apps cache once in the background."""
+        if cls._warm_started and cls._apps_cache:
+            return
+        cls._warm_started = True
+        threading.Thread(
+            target=lambda: cls.get_all_installed_apps(force_refresh=False),
+            name="app-cache-warmup",
+            daemon=True,
+        ).start()
 
     @classmethod
     def _get_start_apps(cls) -> List[AppInfo]:
@@ -157,47 +179,52 @@ class AppHelper:
         if not force_refresh and cls._apps_cache and (now - cls._apps_cache_time < cls._CACHE_TTL):
             return cls._apps_cache
 
-        apps: List[AppInfo] = []
+        with cls._cache_lock:
+            now = time.time()
+            if not force_refresh and cls._apps_cache and (now - cls._apps_cache_time < cls._CACHE_TTL):
+                return cls._apps_cache
 
-        # 1. All StartApps (includes Microsoft Store / MSIX apps like WhatsApp, Telegram, etc.)
-        apps.extend(cls._get_start_apps())
+            apps: List[AppInfo] = []
 
-        # 2. Start Menu & Desktop .lnk shortcuts
-        scan_dirs = [
-            os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
-            os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
-            os.path.expandvars(r"%USERPROFILE%\Desktop"),
-            os.path.expandvars(r"%PUBLIC%\Desktop"),
-        ]
+            # 1. All StartApps (includes Microsoft Store / MSIX apps like WhatsApp, Telegram, etc.)
+            apps.extend(cls._get_start_apps())
 
-        for base_dir in scan_dirs:
-            if not os.path.exists(base_dir):
-                continue
-            for root, _, files in os.walk(base_dir):
-                for f in files:
-                    if f.lower().endswith(".lnk"):
-                        name = f[:-4]
-                        full_path = os.path.join(root, f)
-                        apps.append(AppInfo(name=name, target=full_path))
+            # 2. Start Menu & Desktop .lnk shortcuts
+            scan_dirs = [
+                os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
+                os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+                os.path.expandvars(r"%USERPROFILE%\Desktop"),
+                os.path.expandvars(r"%PUBLIC%\Desktop"),
+            ]
 
-        # 3. Common Windows utilities fallback
-        seen_targets = {a.target.lower() for a in apps}
-        for name, cmd in cls.COMMON_WINDOWS_APPS.items():
-            if cmd.lower() not in seen_targets:
-                seen_targets.add(cmd.lower())
-                apps.append(AppInfo(name=name.title(), target=cmd))
+            for base_dir in scan_dirs:
+                if not os.path.exists(base_dir):
+                    continue
+                for root, _, files in os.walk(base_dir):
+                    for f in files:
+                        if f.lower().endswith(".lnk"):
+                            name = f[:-4]
+                            full_path = os.path.join(root, f)
+                            apps.append(AppInfo(name=name, target=full_path))
 
-        unique_apps: List[AppInfo] = []
-        names_seen = set()
-        for app in apps:
-            norm_name = app.name.lower()
-            if norm_name not in names_seen:
-                names_seen.add(norm_name)
-                unique_apps.append(app)
+            # 3. Common Windows utilities fallback
+            seen_targets = {a.target.lower() for a in apps}
+            for name, cmd in cls.COMMON_WINDOWS_APPS.items():
+                if cmd.lower() not in seen_targets:
+                    seen_targets.add(cmd.lower())
+                    apps.append(AppInfo(name=name.title(), target=cmd))
 
-        cls._apps_cache = sorted(unique_apps, key=lambda a: a.name.lower())
-        cls._apps_cache_time = now
-        return cls._apps_cache
+            unique_apps: List[AppInfo] = []
+            names_seen = set()
+            for app in apps:
+                norm_name = app.name.lower()
+                if norm_name not in names_seen:
+                    names_seen.add(norm_name)
+                    unique_apps.append(app)
+
+            cls._apps_cache = sorted(unique_apps, key=lambda a: a.name.lower())
+            cls._apps_cache_time = time.time()
+            return cls._apps_cache
 
     @classmethod
     def _launch_target(cls, target_cmd: str) -> bool:
@@ -212,6 +239,15 @@ class AppHelper:
             if target_cmd.startswith("start "):
                 subprocess.Popen(target_cmd, shell=True)
                 return True
+            if target_cmd.lower().strip() == "chrome":
+                for chrome_exe in (
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+                ):
+                    if os.path.isfile(chrome_exe):
+                        subprocess.Popen([chrome_exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        return True
             if os.path.exists(target_cmd):
                 os.startfile(target_cmd)
                 return True
@@ -243,13 +279,30 @@ class AppHelper:
                     return f"{disp} ওপেন করা হচ্ছে"
 
         # Pass B: Word / substring match against real installed apps
+        # Prefer native desktop/browser apps before Chrome PWA / extension wrappers (e.g. Chrome Remote Desktop)
+        allow_extension_wrappers = "remote" in target or "desktop" in target
+        primary_candidates = []
+        secondary_candidates = []
         for app in all_apps:
             app_lower = app.name.lower()
-            if app.target.startswith("start ") or app.target.startswith("http"):
+            target_lower = app.target.lower()
+            if target_lower.startswith("start ") or target_lower.startswith("http"):
                 continue
-            if target in app_lower or (len(app_lower) >= 3 and app_lower in target):
-                if cls._launch_target(app.target):
-                    return f"{app.name} ওপেন করা হচ্ছে"
+            is_crx_wrapper = "chrome._crx_" in target_lower or (
+                "remote desktop" in app_lower and not allow_extension_wrappers
+            )
+            if is_crx_wrapper:
+                if allow_extension_wrappers:
+                    secondary_candidates.append(app)
+            else:
+                primary_candidates.append(app)
+
+        for candidate_pool in (primary_candidates, secondary_candidates):
+            for app in candidate_pool:
+                app_lower = app.name.lower()
+                if target in app_lower or (len(app_lower) >= 3 and app_lower in target):
+                    if cls._launch_target(app.target):
+                        return f"{app.name} ওপেন করা হচ্ছে"
 
         # 2. Fallback to COMMON_WINDOWS_APPS (system URIs / web apps)
         for key in (target, raw_target):

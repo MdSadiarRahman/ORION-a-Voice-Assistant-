@@ -19,6 +19,7 @@ from src.helpers.media_controller import MediaController
 from src.helpers.camera_helper import CameraHelper
 from src.helpers.vision_helper import VisionHelper
 from src.helpers.sms_helper import SmsHelper
+from src.helpers.workflow_utils import has_youtube_mention, is_assistant_status_echo, parse_scroll_command
 
 class CommandProcessor:
     APP_NAME_MAPPING = {
@@ -91,6 +92,9 @@ class CommandProcessor:
         Main command parser and executor for the laptop agent.
         """
         cmd = cls.convert_bengali_digits(command.lower().strip())
+
+        if is_assistant_status_echo(command):
+            return ""
 
         # Greeting check
         if cls.is_greeting(cmd) and len(cmd.split()) <= 2:
@@ -264,11 +268,14 @@ class CommandProcessor:
 
         # ১০. সার্চ কমান্ড (গুগল ও ইউটিউব কুইক সার্চ)
         search_keywords = ["search", "সার্চ", "খুঁজো", "খুঁজুন", "দেখাও", "দেখবো", "খুঁজে দাও"]
-        yt_keywords = ["youtube", "ইউটিউবে", "ইউটিউব"]
+        yt_keywords = ["youtube", "youtub", "you tube", "ইউটিউবে", "ইউটিউবের", "ইউটিউব"]
         gg_keywords = ["google", "গুগলে", "গুগল"]
-        open_keywords = ["open", "খুলো", "খোলো", "ওপেন", "চালু", "kholo", "chalu"]
+        open_keywords = [
+            "open", "open koro", "খুলো", "খোলো", "খুলে", "ওপেন", "চালু",
+            "kholo", "khulo", "khule", "chalu", "launch", "চলো",
+        ]
 
-        contains_yt = any(kw in cmd for kw in yt_keywords)
+        contains_yt = has_youtube_mention(cmd)
         contains_gg = any(kw in cmd for kw in gg_keywords)
         contains_search = any(kw in cmd for kw in search_keywords)
 
@@ -277,7 +284,8 @@ class CommandProcessor:
 
             noise_words = [
                 "এ", "তে", "করে", "দিয়ে", "দাও", "করো", "নিয়ে", "ইন", "in", "open",
-                "koro", "search", "খুলো", "ওপেন", "চালু", "করুন", "লাগাও", "please",
+                "koro", "search", "খুলো", "খোলো", "খুলে", "ওপেন", "চালু", "করুন", "লাগাও", "please",
+                "kholo", "khulo", "khule", "chalu", "launch", "চলো", "youtub", "you tube",
                 "app", "অ্যাপ", "কে", "রে", "chrome", "ক্রোম", "ক্রোমে", "browser",
                 "ব্রাউজার", "ব্রাউজারে", "নিয়ে যাও", "যাও"
             ]
@@ -343,14 +351,12 @@ class CommandProcessor:
                 return f"ছবি তোলা হয়েছে। {vision_analysis}"
             return msg
 
-        # ৮. স্ক্রল কমান্ড
-        if any(cls.contains_word(cmd, w) for w in ["up", "উপরে", "উঠো"]):
-            DesktopAutomationHelper.scroll_up()
-            return "উপরে যাওয়া হচ্ছে"
-
-        if any(cls.contains_word(cmd, w) for w in ["down", "নিচে", "নামো"]):
-            DesktopAutomationHelper.scroll_down()
-            return "নিচে যাওয়া হচ্ছে"
+        # ৮. স্ক্রল / পেজ নেভিগেশন কমান্ড (English, বাংলা ও Banglish সহ সব ধরন)
+        scroll_action = parse_scroll_command(command)
+        if scroll_action is not None:
+            nav_reply = DesktopAutomationHelper.execute_vertical_navigation(scroll_action)
+            if nav_reply:
+                return nav_reply
 
         # ৯. কল কমান্ড (কী-ওয়ার্ডসহ)
         if "call" in cmd or "কল" in cmd or "ফোন" in cmd:
@@ -445,13 +451,16 @@ class CommandProcessor:
                 cls._decision_engine = HybridDecisionEngine()
             _, h_reply = cls._decision_engine.process_query(command)
             if h_reply and "বুঝতে পারিনি" not in h_reply:
+                cls._last_unhandled_query = None
                 return h_reply
         except Exception:
             pass
 
+        cls._last_unhandled_query = command.strip()
         return "UNKNOWN_COMMAND"
 
     _decision_engine = None
+    _last_unhandled_query = None
 
     @classmethod
     def is_a_command(cls, command: str) -> bool:
@@ -461,7 +470,7 @@ class CommandProcessor:
         if not command or not command.strip():
             return False
 
-        if extract_explicit_file_path(command):
+        if extract_explicit_file_path(command) or parse_scroll_command(command) is not None:
             return True
 
         # Check with FastCommandRouter for natural variations (e.g. "I want to listen to Kamariya")
@@ -475,18 +484,24 @@ class CommandProcessor:
         cmd = cls.convert_bengali_digits(command.lower().strip())
         keywords = [
             "কল", "call", "ফোন", "phone", "টাইপিং", "টাইপ", "typing", "উপরে", "up",
-            "নিচে", "down", "সার্চ", "search", "ওপেন", "open", "খুলো", "খোলো",
+            "নিচে", "down", "সার্চ", "search", "ওপেন", "open", "খুলো", "খোলো", "kholo", "khulo",
             "বন্ধ", "stop", "exit", "close", "খুঁজো", "দেখাও", "দেখবো", "ইউটিউব",
-            "youtube", "গুগল", "google", "চার্জ", "battery", "ব্যাটারি", "সময়", "সময়",
+            "youtube", "youtub", "গুগল", "google", "চার্জ", "battery", "ব্যাটারি", "সময়", "সময়",
             "time", "তারিখ", "date", "ছবি", "ক্যামেরা", "camera", "ব্রাউজার", "browse",
             "পিডিএফ", "pdf", "ডকুমেন্ট", "document", "প্লে", "play", "গান", "ভিডিও",
             "স্ক্রিনশট", "screenshot", "অটোমেশন", "automation", "হোয়াটসঅ্যাপ", "whatsapp",
+            "টেলিগ্রাম", "telegram", "gmail", "জিমেইল", "email", "ইমেইল", "sent",
             "ডকলিং", "docling", "ওয়ার্ড", "docx", "পাওয়ারপয়েন্ট", "pptx", "এক্সেল", "xlsx", "চাংক", "chunk",
             "ফাইল", "file", "আবহাওয়া", "আবহাওয়া", "weather", "abohawa", "তাপমাত্রা", "বৃষ্টি",
             "মেসেজ", "এসএমএস", "sms", "চালাও", "বাজাও", "শোনাও", "ছাড়ো", "শুনবো", "সং", "song", "মিউজিক", "music",
             "ল্যাপটপ", "laptop", "প্রাইস", "price", "কম্পেয়ার", "compare", "ফিচার", "features", "স্পেক", "specs",
             "স্যামসাং", "samsung", "এইচপি", "hp", "টাকা", "taka", "বাজেট", "budget", "cheapest", "পণ্য", "product",
-            "অ্যাসাইনমেন্ট", "assignment", "সলভ", "solve", "সমাধান", "রিসার্চ", "research", "রিপোর্ট", "report"
+            "অ্যাসাইনমেন্ট", "assignment", "সলভ", "solve", "সমাধান", "রিসার্চ", "research", "রিপোর্ট", "report",
+            "edge", "firefox", "brave", "daraz", "দারাজ", "facebook", "ফেসবুক", "github", "গিটহাব",
+            "wikipedia", "উইকিপিডিয়া", "উইকিপিডিয়া", "amazon", "linkedin", "chatgpt", "this pc", "দিস পিসি",
+            "drive", "ড্রাইভ", "folder", "ফোল্ডার", "page", "পেজ", "tab", "ট্যাব", "ট্যাবে",
+            "উইন্ডো", "window", "ঢুকো", "ঢোকো", "dhuko", "downloads", "ডাউনলোডস", "desktop", "ডেস্কটপ",
+            "zoom", "জুম", "address bar", "অ্যাড্রেস বার", "search bar", "সার্চ বার"
         ]
 
         if any(kw in cmd for kw in keywords):

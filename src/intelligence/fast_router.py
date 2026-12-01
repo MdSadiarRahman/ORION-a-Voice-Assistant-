@@ -5,6 +5,7 @@ supporting Bangla, English, and Banglish without invoking heavy LLMs.
 """
 import re
 from typing import Optional, Dict, Any
+from src.helpers.workflow_utils import parse_scroll_command
 from src.intelligence.intent_engine import Intent, IntentResult, IntentEngine
 
 
@@ -18,6 +19,8 @@ class FastCommandRouter:
         "google": "google",
         "ইউটিউব": "youtube",
         "youtube": "youtube",
+        "youtub": "youtube",
+        "you tube": "youtube",
         "yt": "youtube",
         "ফেসবুক": "facebook",
         "facebook": "facebook",
@@ -278,7 +281,19 @@ class FastCommandRouter:
         has_open_verb = any(v in norm for v in open_verbs)
 
         for name_alias, target_cmd in cls.APP_NAME_MAPPING.items():
-            if norm == name_alias or (has_open_verb and name_alias in norm):
+            matched_alias = (
+                norm == name_alias
+                or (
+                    has_open_verb
+                    and bool(
+                        re.search(
+                            rf"(^|[^\w\u0980-\u09FF]){re.escape(name_alias)}($|[^\w\u0980-\u09FF])",
+                            norm,
+                        )
+                    )
+                )
+            )
+            if matched_alias:
                 return IntentResult(
                     intent=Intent.OPEN_APPLICATION,
                     action="open_app",
@@ -313,10 +328,9 @@ class FastCommandRouter:
             )
 
         # 11. DESKTOP NAVIGATION
-        if any(norm == w or norm.startswith(w) for w in ["scroll up", "up", "উপরে যাও", "উপরে উঠো", "উপরে"]):
-            return IntentResult(intent=Intent.DESKTOP_NAVIGATION, action="scroll_up", confidence=0.98, raw_query=raw, source="fast_router")
-        if any(norm == w or norm.startswith(w) for w in ["scroll down", "down", "নিচে যাও", "নিচে নামো", "নিচে"]):
-            return IntentResult(intent=Intent.DESKTOP_NAVIGATION, action="scroll_down", confidence=0.98, raw_query=raw, source="fast_router")
+        scroll_action = parse_scroll_command(raw)
+        if scroll_action is not None:
+            return IntentResult(intent=Intent.DESKTOP_NAVIGATION, action=scroll_action, confidence=0.98, raw_query=raw, source="fast_router")
         if any(norm == w or norm.startswith(w) for w in ["go home", "show desktop", "হোমে যাও", "ডেস্কটপ দেখাও"]):
             return IntentResult(intent=Intent.DESKTOP_NAVIGATION, action="go_home", confidence=0.98, raw_query=raw, source="fast_router")
 

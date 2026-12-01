@@ -6,7 +6,11 @@ import asyncio
 import os
 import logging
 from typing import Optional, Callable
-from src.browser_agent.browser_config import is_browser_use_available, get_browser_settings
+from src.browser_agent.browser_config import (
+    is_browser_use_available,
+    load_browser_use_classes,
+    get_browser_settings,
+)
 from src.browser_agent.browser_fallback import BrowserFallbackAgent
 
 logger = logging.getLogger(__name__)
@@ -41,7 +45,10 @@ class BrowserUseAgent:
             return BrowserFallbackAgent.execute_basic_task(task)
 
         try:
-            from browser_use import Agent, Browser
+            classes = load_browser_use_classes()
+            if classes is None:
+                return BrowserFallbackAgent.execute_basic_task(task)
+            Agent, Browser = classes
             
             # Configure browser instance (Chrome / Chromium)
             browser_type = self.settings.get("browser_type", "chrome")

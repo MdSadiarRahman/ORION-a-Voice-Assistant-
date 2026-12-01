@@ -12,6 +12,7 @@ Uses sounddevice (or PyAudio fallback) with:
 from __future__ import annotations
 
 from collections import deque
+import importlib
 import importlib.util
 import json
 import os
@@ -169,16 +170,31 @@ class SoundDeviceMicrophone:
             pass
 
     def calibrate_ambient(self, duration: float = 0.35, stop_checker: Optional[Callable[[], bool]] = None) -> float:
-        """Measures short room-noise baseline using bandpass energy & PSD tracking."""
+        """Measures short room-noise baseline using quietest bandpass frames so transient speech does not inflate the floor."""
         calib_start = time.time()
+        collected = []
         while time.time() - calib_start < duration:
             if stop_checker and stop_checker():
                 break
             try:
                 chunk = self.audio_queue.get(timeout=0.08)
-                self.vad.calibrate_frame(chunk)
+                arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                if len(arr) > 0:
+                    _, frame_rms, _ = self.vad._filter_and_spectrum(arr)
+                    collected.append((frame_rms, chunk))
             except queue.Empty:
                 continue
+
+        if collected:
+            if len(collected) >= 4:
+                collected.sort(key=lambda item: item[0])
+                keep_n = max(2, int(len(collected) * 0.65))
+                selected = [c for _, c in collected[:keep_n]]
+            else:
+                selected = [c for _, c in collected]
+            for chunk in selected:
+                self.vad.calibrate_frame(chunk)
+
         self._needs_recalibration = False
         return self.vad.noise_floor_rms
 
@@ -192,17 +208,24 @@ class SoundDeviceMicrophone:
     ):
         import speech_recognition as sr
 
-        # 1. If assistant is speaking right now, mute mic and wait until speaking finishes
-        if is_speaking_checker and is_speaking_checker():
+        # 1. If assistant is speaking OR mic was muted during TTS, wait/drain cooldown & ALWAYS unmute
+        if self.is_muted or (is_speaking_checker and is_speaking_checker()):
             self.is_muted = True
             self.drain()
-            while is_speaking_checker() and not stop_checker():
+            while is_speaking_checker and is_speaking_checker() and not stop_checker():
                 time.sleep(0.06)
-            # Acoustic cooldown delay so room loudspeaker reverberation fades before listening again
-            time.sleep(0.35)
+            # Acoustic cooldown delay while draining loudspeaker reverberation tail
+            cooldown_end = time.time() + 0.55
+            while time.time() < cooldown_end and not stop_checker():
+                if is_speaking_checker and is_speaking_checker():
+                    cooldown_end = time.time() + 0.55
+                self.drain()
+                time.sleep(0.05)
             self.drain()
             self.is_muted = False
             self.vad.reset_state(reset_floor=False)
+
+        self.is_muted = False
 
         # Quick baseline calibration only on startup or explicit user recalibration
         if self._needs_recalibration:
@@ -339,6 +362,7 @@ class VoiceRecognizerHelper:
 
         self.is_listening = False
         self._stop_requested = False
+        self._session_seq = 0
         self._listen_thread: Optional[threading.Thread] = None
         self._sd_mic: Optional[SoundDeviceMicrophone] = None
         self._whisper_model = None
@@ -373,9 +397,11 @@ class VoiceRecognizerHelper:
         if self.is_listening and self._listen_thread and self._listen_thread.is_alive():
             return
 
+        self._session_seq += 1
+        seq = self._session_seq
         self._stop_requested = False
         self.is_listening = True
-        self._listen_thread = threading.Thread(target=self._listen_loop, daemon=True)
+        self._listen_thread = threading.Thread(target=self._listen_loop, args=(seq,), daemon=True)
         self._listen_thread.start()
 
     @staticmethod
@@ -446,10 +472,11 @@ class VoiceRecognizerHelper:
         """Tries optional zero-network local STT engines (faster-whisper or Vosk) if installed."""
         if importlib.util.find_spec("faster_whisper") is not None:
             try:
-                from faster_whisper import WhisperModel
+                fw_mod = importlib.import_module("faster_whisper")
+                whisper_model_cls = getattr(fw_mod, "WhisperModel")
 
                 if self._whisper_model is None:
-                    self._whisper_model = WhisperModel(
+                    self._whisper_model = whisper_model_cls(
                         os.getenv("VOICEMATE_WHISPER_MODEL", "base"),
                         device="cpu",
                         compute_type="int8",
@@ -547,7 +574,9 @@ class VoiceRecognizerHelper:
         is_typing = bool(self.is_typing_checker()) if self.is_typing_checker else False
         return normalize_asr_transcript(text, is_typing_mode=is_typing)
 
-    def _listen_loop(self):
+    def _listen_loop(self, session_seq: Optional[int] = None):
+        if session_seq is None:
+            session_seq = self._session_seq
         try:
             import speech_recognition as sr
         except ImportError:
@@ -555,8 +584,11 @@ class VoiceRecognizerHelper:
             self.on_error("মাইক্রোফোন লাইব্রেরি পাওয়া যায়নি। টেক্সট বক্সে টাইপ করে কমান্ড দিতে পারেন।")
             return
 
+        def _should_stop() -> bool:
+            return self._stop_requested or (session_seq != self._session_seq)
+
         recognizer = sr.Recognizer()
-        recognizer.operation_timeout = 8.0
+        recognizer.operation_timeout = 5.5
         recognizer.dynamic_energy_threshold = True
         recognizer.dynamic_energy_adjustment_damping = 0.15
         recognizer.dynamic_energy_adjustment_ratio = 1.6
@@ -566,15 +598,18 @@ class VoiceRecognizerHelper:
         # Strategy 1: Try sounddevice DSP capture when available (preferred for Windows Python 3.14 & STFT denoising)
         use_sd = False
         sr_mic = None
+        local_sd_mic: Optional[SoundDeviceMicrophone] = None
         if importlib.util.find_spec("sounddevice") is not None:
             try:
-                self._sd_mic = SoundDeviceMicrophone(
+                local_sd_mic = SoundDeviceMicrophone(
                     noise_mode=self.noise_mode,
                     on_audio_level=self.on_audio_level,
                 )
-                self._sd_mic.start()
+                local_sd_mic.start()
+                self._sd_mic = local_sd_mic
                 use_sd = True
             except Exception:
+                local_sd_mic = None
                 self._sd_mic = None
                 use_sd = False
 
@@ -590,29 +625,48 @@ class VoiceRecognizerHelper:
                 return
 
         self.is_listening = True
+        ready_announced = False
 
-        while not self._stop_requested:
+        while not _should_stop():
             if self.is_speaking_checker and self.is_speaking_checker():
-                time.sleep(0.08)
+                if local_sd_mic:
+                    local_sd_mic.is_muted = True
+                    local_sd_mic.drain()
+                ready_announced = False
+                time.sleep(0.06)
                 continue
 
-            if self.on_ready:
+            if use_sd and local_sd_mic and local_sd_mic.is_muted:
+                cooldown_end = time.time() + 0.55
+                while time.time() < cooldown_end and not _should_stop():
+                    if self.is_speaking_checker and self.is_speaking_checker():
+                        break
+                    local_sd_mic.drain()
+                    time.sleep(0.05)
+                if self.is_speaking_checker and self.is_speaking_checker():
+                    continue
+                local_sd_mic.drain()
+                local_sd_mic.is_muted = False
+                local_sd_mic.vad.reset_state(reset_floor=False)
+
+            if not ready_announced and self.on_ready:
                 try:
                     self.on_ready()
                 except Exception:
                     pass
+                ready_announced = True
 
             audio = None
             raw_fallback = None
             try:
-                if use_sd and self._sd_mic:
-                    audio = self._sd_mic.listen_phrase(
-                        stop_checker=lambda: self._stop_requested,
+                if use_sd and local_sd_mic:
+                    audio = local_sd_mic.listen_phrase(
+                        stop_checker=_should_stop,
                         is_speaking_checker=self.is_speaking_checker,
                         timeout=5.0,
                         phrase_time_limit=10.0,
                     )
-                    raw_fallback = self._sd_mic.last_raw_audio
+                    raw_fallback = local_sd_mic.last_raw_audio
                 elif sr_mic:
                     if self.is_speaking_checker and self.is_speaking_checker():
                         time.sleep(0.15)
@@ -626,30 +680,40 @@ class VoiceRecognizerHelper:
                     audio = sr.AudioData(cleaned_pcm.tobytes(), 16000, 2)
 
                 if self.is_speaking_checker and self.is_speaking_checker():
-                    if self._sd_mic:
-                        self._sd_mic.drain()
+                    if local_sd_mic:
+                        local_sd_mic.drain()
+                    ready_announced = False
                     continue
 
-                if audio is not None and not self._stop_requested:
+                if audio is not None and not _should_stop():
+                    stt_t0 = time.time()
                     text = self._recognize_audio_smart(recognizer, audio, raw_fallback=raw_fallback)
+                    stt_elapsed = time.time() - stt_t0
                     if text:
+                        ready_announced = False
                         self.on_result(text)
+                    elif use_sd and local_sd_mic and stt_elapsed > 1.2:
+                        local_sd_mic.drain()
 
             except sr.WaitTimeoutError:
                 continue
             except Exception as e:
-                if not self._stop_requested:
+                ready_announced = False
+                if not _should_stop():
                     self.on_error(str(e))
                 time.sleep(0.3)
 
-        if self._sd_mic:
-            self._sd_mic.stop()
-            self._sd_mic = None
+        if local_sd_mic:
+            local_sd_mic.stop()
+            if self._sd_mic is local_sd_mic:
+                self._sd_mic = None
 
-        self.is_listening = False
+        if session_seq == self._session_seq:
+            self.is_listening = False
 
     def stop_listening(self):
         self._stop_requested = True
+        self._session_seq += 1
         if self._sd_mic:
             self._sd_mic.stop()
         self.is_listening = False

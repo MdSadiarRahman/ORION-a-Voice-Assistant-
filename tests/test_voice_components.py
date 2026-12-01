@@ -200,6 +200,196 @@ class TestVoiceComponents(unittest.TestCase):
         recal = bridge.recalibrate_microphone()
         self.assertEqual(recal["status"], "ok")
 
+    def test_whatsapp_echo_feedback_loop_and_sync_speaking_guard(self):
+        import time as _time
+        from unittest.mock import patch
+        from src.agent_service import AgentService
+        from src.helpers.app_helper import AppHelper
+        from src.helpers.interactive_workflows import FeatureWorkflowHub
+
+        tts = TtsHelper()
+        # Synchronous is_speaking guard must engage immediately before worker finishes
+        with patch.object(tts, "_speak_bengali_gtts", side_effect=lambda *_: (_time.sleep(0.08), True)[1]), \
+             patch.object(tts, "_speak_sapi_com", return_value=True):
+            tts.speak("হোয়াটসঅ্যাপ খোলা হয়েছে।")
+            self.assertTrue(tts.is_speaking)
+        _time.sleep(0.12)
+
+        service = AgentService.__new__(AgentService)
+        service.is_running = False
+        service.is_listening = False
+        service.is_speaking = False
+        service.is_typing_mode = False
+        service.is_waiting_for_search = False
+        service.search_target = ""
+        service._recent_spoken_phrases = []
+        service._last_tts_end_time = _time.time() - 4.0  # simulate 4s VAD + Google STT round-trip delay
+        service.on_state_change = None
+        service.tts = None
+        service.decision_engine = None
+        service.workflow_hub = FeatureWorkflowHub()
+        service.youtube_workflow = service.workflow_hub.youtube
+        service._notify_state = Mock()
+        service.speak = Mock(side_effect=lambda txt, start_listening_after=True: service._register_spoken_phrase(txt))
+
+        with patch.object(AppHelper, "open_app", return_value="whatsapp ওপেন করা হচ্ছে") as mock_open:
+            service.process_results("whatsapp open")
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(service.speak.call_count, 1)
+
+            # Acoustic feedback variants arriving 4s later (with Bengali NFD/NFC & Banglish STT drift)
+            for echo_text in (
+                "হোয়াটসঅ্যাপ খোলা হয়েছে।",
+                "whatsapp চালু করা হচ্ছে",
+                "whatsapp chalu kora hosse",
+            ):
+                service._last_tts_end_time = _time.time() - 4.0
+                service.process_results(echo_text)
+
+            # Must still be called only ONCE — never re-opening WhatsApp or repeating speech
+            self.assertEqual(mock_open.call_count, 1)
+            self.assertEqual(service.speak.call_count, 1)
+
+        # Real imperative follow-up & single-word commands must NOT be discarded
+        service._last_tts_end_time = _time.time() - 4.0
+        self.assertFalse(service._is_echo_of_assistant("হোয়াটসঅ্যাপ খোলো"))
+        self.assertFalse(service._is_echo_of_assistant("whatsapp"))
+
+    def test_mic_unmutes_cleanly_when_tts_finished_before_listen_phrase(self):
+        import threading as _threading
+        import time as _time
+
+        sd_mic = SoundDeviceMicrophone(sample_rate=16000, chunk_duration=0.03, noise_mode="auto")
+        sd_mic._is_active = True
+        sd_mic.is_muted = True  # simulates _listen_loop muting while TTS played
+        sd_mic._needs_recalibration = False
+
+        sr_hz = 16000
+        frame_len = 480
+        t = np.arange(frame_len, dtype=np.float32) / sr_hz
+        speech_chunk = (np.sin(2.0 * np.pi * 450.0 * t) * 4500.0).astype(np.int16)
+        quiet_chunk = np.zeros(frame_len, dtype=np.int16)
+
+        # Feed speech right after cooldown finishes using callback while unmuted
+        def _feeder():
+            _time.sleep(0.62)
+            for _ in range(18):
+                sd_mic._audio_callback(speech_chunk.reshape(-1, 1), frame_len, None, None)
+                _time.sleep(0.015)
+            for _ in range(36):
+                sd_mic._audio_callback(quiet_chunk.reshape(-1, 1), frame_len, None, None)
+                _time.sleep(0.025)
+
+        feeder = _threading.Thread(target=_feeder, daemon=True)
+        feeder.start()
+        captured = sd_mic.listen_phrase(
+            stop_checker=lambda: False,
+            is_speaking_checker=lambda: False,
+            timeout=3.5,
+            phrase_time_limit=4.0,
+            silence_limit=0.5,
+        )
+        feeder.join(timeout=1.5)
+        self.assertFalse(sd_mic.is_muted)
+        self.assertIsNotNone(captured)
+
+    def test_tts_winmm_open_failure_powershell_sta_and_winrt_fallback(self):
+        import types
+        from unittest.mock import patch
+        from src.helpers.tts_helper import TtsHelper, transliterate_bengali_for_tts
+
+        tts = TtsHelper()
+        tts._engine = None
+
+        # 1. winmm open returning error 277 must return False immediately without calling play
+        calls = []
+        fake_winmm = types.SimpleNamespace(
+            mciSendStringW=lambda cmd, *args: (calls.append(cmd), 277 if cmd.startswith("open ") else 0)[1]
+        )
+        fake_ctypes = types.SimpleNamespace(
+            windll=types.SimpleNamespace(winmm=fake_winmm),
+            create_unicode_buffer=lambda n: types.SimpleNamespace(value="stopped"),
+        )
+        with patch("src.helpers.tts_helper.sys.platform", "win32"), \
+             patch("src.helpers.tts_helper.ctypes", fake_ctypes):
+            self.assertFalse(tts._play_mp3_winmm("C:/tmp/fake.mp3"))
+        self.assertGreaterEqual(len(calls), 1)
+        self.assertFalse(any(c.startswith("play ") for c in calls))
+
+        # 2. PowerShell MP3 player fallback must launch with -STA flag
+        popen_cmds = []
+
+        class _FakeProc:
+            returncode = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        def _fake_popen(cmd, **kwargs):
+            popen_cmds.append(list(cmd))
+            return _FakeProc()
+
+        with patch("src.helpers.tts_helper.sys.platform", "win32"), \
+             patch("src.helpers.tts_helper.subprocess.Popen", side_effect=_fake_popen):
+            self.assertTrue(tts._play_mp3_powershell_sta("C:/tmp/fake.mp3"))
+        self.assertEqual(len(popen_cmds), 1)
+        self.assertIn("-STA", popen_cmds[0])
+
+        # 3. Bengali transliteration + WinRT fallback invoked when gTTS, pyttsx3, and SAPI fail
+        rom = transliterate_bengali_for_tts("ভয়েস মেট প্রস্তুত। চার্জ 70")
+        self.assertIn("Voice Mate", rom)
+        self.assertIn("70", rom)
+
+        winrt_calls = []
+        with patch.object(tts, "_speak_bengali_gtts", return_value=False), \
+             patch.object(tts, "_speak_sapi_com", return_value=False), \
+             patch.object(tts, "_speak_winrt_tts", side_effect=lambda txt: (winrt_calls.append(txt), True)[1]):
+            tts.speak("ভয়েস মেট সক্রিয় আছে", sync=True)
+        self.assertEqual(winrt_calls, ["ভয়েস মেট সক্রিয় আছে"])
+        self.assertFalse(tts.is_speaking)
+
+    def test_battery_monitoring_waits_initial_interval_before_announcing(self):
+        import time as _time
+        from unittest.mock import patch
+        from src.helpers.battery_helper import BatteryHelper
+
+        spoken = []
+        BatteryHelper.stop_monitoring()
+        BatteryHelper._last_announced_level = -1
+        with patch.object(BatteryHelper, "get_battery_info", return_value={"percent": 70, "charging": False, "is_laptop": True}):
+            BatteryHelper.start_monitoring(spoken.append, interval_seconds=5)
+            _time.sleep(0.25)
+            BatteryHelper.stop_monitoring()
+        self.assertEqual(spoken, [])
+
+    def test_vad_detects_soft_speech_without_floor_creep(self):
+        sr_hz = 16000
+        frame_len = int(sr_hz * 0.03)
+        vad = StreamingBandpassVAD(sample_rate=sr_hz, mode="auto")
+        rng = np.random.default_rng(7)
+        t = np.arange(frame_len, dtype=np.float32) / sr_hz
+
+        for _ in range(12):
+            room = (30.0 * np.sin(2.0 * np.pi * 60.0 * t) + rng.normal(0, 20.0, frame_len)).astype(np.int16)
+            vad.calibrate_frame(room)
+        baseline_floor = vad.noise_floor_rms
+
+        soft_voice = (
+            90.0 * np.sin(2.0 * np.pi * 190.0 * t)
+            + 70.0 * np.sin(2.0 * np.pi * 520.0 * t)
+            + 50.0 * np.sin(2.0 * np.pi * 1250.0 * t)
+        ).astype(np.int16)
+        hits = 0
+        for _ in range(10):
+            sp, *_ = vad.evaluate_frame(soft_voice, in_speech=(hits > 0))
+            if sp:
+                hits += 1
+        self.assertGreaterEqual(hits, 8)
+        self.assertLess(vad.noise_floor_rms, baseline_floor * 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

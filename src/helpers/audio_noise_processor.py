@@ -13,6 +13,7 @@ microphone speech capture and intelligibility in noisy desktop environments:
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import re
 from dataclasses import dataclass
@@ -45,10 +46,10 @@ NOISE_PROFILES: Dict[str, NoiseProfileConfig] = {
         name="quiet",
         lowcut_hz=75.0,
         highcut_hz=7500.0,
-        trigger_mult=1.55,
-        keep_mult=1.20,
-        min_rms_floor=110.0,
-        sfm_max=0.68,
+        trigger_mult=1.45,
+        keep_mult=1.15,
+        min_rms_floor=52.0,
+        sfm_max=0.70,
         core_ratio_min=0.22,
         silence_limit_sec=0.85,
         prop_decrease=0.45,
@@ -59,11 +60,11 @@ NOISE_PROFILES: Dict[str, NoiseProfileConfig] = {
         name="auto",
         lowcut_hz=90.0,
         highcut_hz=7200.0,
-        trigger_mult=1.85,
-        keep_mult=1.32,
-        min_rms_floor=150.0,
-        sfm_max=0.58,
-        core_ratio_min=0.30,
+        trigger_mult=1.55,
+        keep_mult=1.20,
+        min_rms_floor=68.0,
+        sfm_max=0.62,
+        core_ratio_min=0.28,
         silence_limit_sec=1.05,
         prop_decrease=0.76,
         oversubtraction=1.35,
@@ -73,11 +74,11 @@ NOISE_PROFILES: Dict[str, NoiseProfileConfig] = {
         name="noisy",
         lowcut_hz=110.0,
         highcut_hz=6400.0,
-        trigger_mult=2.05,
-        keep_mult=1.40,
-        min_rms_floor=190.0,
-        sfm_max=0.52,
-        core_ratio_min=0.36,
+        trigger_mult=1.80,
+        keep_mult=1.30,
+        min_rms_floor=125.0,
+        sfm_max=0.55,
+        core_ratio_min=0.34,
         silence_limit_sec=1.15,
         prop_decrease=0.83,
         oversubtraction=1.60,
@@ -87,11 +88,11 @@ NOISE_PROFILES: Dict[str, NoiseProfileConfig] = {
         name="aggressive",
         lowcut_hz=135.0,
         highcut_hz=5000.0,
-        trigger_mult=2.25,
-        keep_mult=1.48,
-        min_rms_floor=230.0,
-        sfm_max=0.46,
-        core_ratio_min=0.42,
+        trigger_mult=2.15,
+        keep_mult=1.42,
+        min_rms_floor=200.0,
+        sfm_max=0.48,
+        core_ratio_min=0.40,
         silence_limit_sec=1.20,
         prop_decrease=0.88,
         oversubtraction=1.85,
@@ -143,6 +144,8 @@ class StreamingBandpassVAD:
         self.noise_floor_rms: float = 140.0
         self.noise_psd: Optional[np.ndarray] = None
         self._initialized_floor: bool = False
+        self._win_cache: Dict[int, np.ndarray] = {}
+        self._core_mask_cache: Dict[int, np.ndarray] = {}
 
     @staticmethod
     def _design_bandpass(sr: int, profile: NoiseProfileConfig) -> np.ndarray:
@@ -171,7 +174,7 @@ class StreamingBandpassVAD:
         filtered, rms, psd = self._filter_and_spectrum(chunk)
         _ = filtered
         if not self._initialized_floor:
-            self.noise_floor_rms = max(rms, 35.0)
+            self.noise_floor_rms = min(max(rms, 35.0), 450.0)
             self.noise_psd = psd.copy()
             self._initialized_floor = True
         else:
@@ -191,8 +194,12 @@ class StreamingBandpassVAD:
         rms = float(np.sqrt(np.mean(filtered * filtered) + 1e-8))
 
         n = len(filtered)
-        win = np.hanning(n).astype(np.float32) if n > 4 else np.ones(n, dtype=np.float32)
-        spec = np.fft.rfft(filtered * win, n=max(256, int(2 ** np.ceil(np.log2(max(n, 32))))))
+        win = self._win_cache.get(n)
+        if win is None:
+            win = np.hanning(n).astype(np.float32) if n > 4 else np.ones(n, dtype=np.float32)
+            self._win_cache[n] = win
+        n_fft = max(256, int(2 ** np.ceil(np.log2(max(n, 32)))))
+        spec = np.fft.rfft(filtered * win, n=n_fft)
         psd = (np.abs(spec) ** 2).astype(np.float32)
         return filtered, rms, psd
 
@@ -203,10 +210,12 @@ class StreamingBandpassVAD:
         """
         filtered, rms, psd = self._filter_and_spectrum(chunk)
         n_fft = (len(psd) - 1) * 2
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / self.sample_rate)
-
-        # Sub-band mask: human voice formants and core intelligibility (300 - 3400 Hz)
-        core_mask = (freqs >= 280.0) & (freqs <= 3600.0)
+        core_mask = self._core_mask_cache.get(n_fft)
+        if core_mask is None:
+            freqs = np.fft.rfftfreq(n_fft, d=1.0 / self.sample_rate)
+            # Sub-band mask: human voice formants and core intelligibility (300 - 3400 Hz)
+            core_mask = (freqs >= 280.0) & (freqs <= 3600.0)
+            self._core_mask_cache[n_fft] = core_mask
         total_energy = float(np.sum(psd) + 1e-9)
         core_energy = float(np.sum(psd[core_mask]) + 1e-9) if np.any(core_mask) else total_energy
         core_ratio = core_energy / total_energy
@@ -216,7 +225,7 @@ class StreamingBandpassVAD:
         sfm = float(np.exp(np.mean(np.log(core_psd))) / (np.mean(core_psd) + 1e-9))
 
         if not self._initialized_floor:
-            self.noise_floor_rms = max(rms, 40.0)
+            self.noise_floor_rms = min(max(rms, 40.0), max(self.profile.min_rms_floor * 2.0, 260.0))
             self.noise_psd = psd.copy()
             self._initialized_floor = True
 
@@ -243,17 +252,24 @@ class StreamingBandpassVAD:
 
         # Adaptive asymmetric noise floor tracking on non-speech frames
         if not is_speech:
-            # Fast adaptation downward when room quiets; cautious adaptation upward against gradual noise rise
-            if rms < self.noise_floor_rms:
-                alpha = 0.84
-            elif ratio < prof.trigger_mult * 1.15:
-                alpha = 0.93
-            else:
-                alpha = 0.985
-            self.noise_floor_rms = max(35.0, alpha * self.noise_floor_rms + (1.0 - alpha) * rms)
-            if self.noise_psd is not None and len(self.noise_psd) == len(psd):
-                psd_alpha = 0.92 if rms < self.noise_floor_rms * 1.5 else 0.98
-                self.noise_psd = psd_alpha * self.noise_psd + (1.0 - psd_alpha) * psd
+            # Never let quiet harmonic speech below min_rms_floor creep the ambient noise floor upward
+            looks_tonal_voice = (
+                sfm <= prof.sfm_max
+                and core_ratio >= prof.core_ratio_min
+                and ratio >= 1.25
+            )
+            if not looks_tonal_voice:
+                # Fast adaptation downward when room quiets; cautious adaptation upward against gradual noise rise
+                if rms < self.noise_floor_rms:
+                    alpha = 0.84
+                elif ratio < prof.trigger_mult * 1.15:
+                    alpha = 0.93
+                else:
+                    alpha = 0.985
+                self.noise_floor_rms = max(35.0, alpha * self.noise_floor_rms + (1.0 - alpha) * rms)
+                if self.noise_psd is not None and len(self.noise_psd) == len(psd):
+                    psd_alpha = 0.92 if rms < self.noise_floor_rms * 1.5 else 0.98
+                    self.noise_psd = psd_alpha * self.noise_psd + (1.0 - psd_alpha) * psd
 
         return is_speech, rms, self.noise_floor_rms, snr_db, sfm
 
@@ -386,7 +402,7 @@ class SpeechEnhancer:
             cleaned = self._wiener_spectral_denoise(filtered, noise_ref_flt) if self.profile.prop_decrease > 0.5 else filtered
         elif _HAS_NOISEREDUCE and len(filtered) >= 1024:
             try:
-                import noisereduce as nr
+                nr = importlib.import_module("noisereduce")
 
                 cleaned = nr.reduce_noise(
                     y=filtered,

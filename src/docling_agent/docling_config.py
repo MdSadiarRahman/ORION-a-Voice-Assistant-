@@ -2,6 +2,7 @@
 Configuration and Environment Discovery for Docling Multimodal Document Intelligence.
 Tracks Docling repository path, OCR preferences, table options, and exports.
 """
+import importlib
 import sys
 from pathlib import Path
 from typing import Dict, Any
@@ -25,8 +26,8 @@ if DOCLING_REPO_DIR.exists() and str(DOCLING_REPO_DIR) not in sys.path:
 def is_docling_installed() -> bool:
     """Checks if Docling and its DocumentConverter are available."""
     try:
-        from docling.document_converter import DocumentConverter  # noqa: F401
-        return True
+        doc_conv_mod = importlib.import_module("docling.document_converter")
+        return hasattr(doc_conv_mod, "DocumentConverter")
     except (ImportError, ModuleNotFoundError, Exception):
         return False
 
