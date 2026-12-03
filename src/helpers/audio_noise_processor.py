@@ -16,6 +16,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -60,15 +61,15 @@ NOISE_PROFILES: Dict[str, NoiseProfileConfig] = {
         name="auto",
         lowcut_hz=90.0,
         highcut_hz=7200.0,
-        trigger_mult=1.55,
-        keep_mult=1.20,
-        min_rms_floor=68.0,
-        sfm_max=0.62,
-        core_ratio_min=0.28,
-        silence_limit_sec=1.05,
-        prop_decrease=0.76,
-        oversubtraction=1.35,
-        spectral_floor=0.16,
+        trigger_mult=1.48,
+        keep_mult=1.16,
+        min_rms_floor=56.0,
+        sfm_max=0.64,
+        core_ratio_min=0.26,
+        silence_limit_sec=0.95,
+        prop_decrease=0.56,
+        oversubtraction=1.12,
+        spectral_floor=0.24,
     ),
     "noisy": NoiseProfileConfig(
         name="noisy",
@@ -144,6 +145,7 @@ class StreamingBandpassVAD:
         self.noise_floor_rms: float = 140.0
         self.noise_psd: Optional[np.ndarray] = None
         self._initialized_floor: bool = False
+        self._settled_noise_frames: int = 0
         self._win_cache: Dict[int, np.ndarray] = {}
         self._core_mask_cache: Dict[int, np.ndarray] = {}
 
@@ -168,21 +170,27 @@ class StreamingBandpassVAD:
             self.noise_floor_rms = 140.0
             self.noise_psd = None
             self._initialized_floor = False
+            self._settled_noise_frames = 0
 
     def calibrate_frame(self, chunk: np.ndarray) -> float:
         """Updates baseline ambient noise RMS & PSD from an assumed non-speech chunk."""
         filtered, rms, psd = self._filter_and_spectrum(chunk)
         _ = filtered
+        max_calib = 420.0 if self.profile.name in ("noisy", "aggressive") else 240.0
+        capped_rms = min(max(rms, 35.0), max_calib)
         if not self._initialized_floor:
-            self.noise_floor_rms = min(max(rms, 35.0), 450.0)
+            self.noise_floor_rms = capped_rms
             self.noise_psd = psd.copy()
             self._initialized_floor = True
         else:
-            # Guard against coughs/clicks during quick calibration using gentle smoothing
-            alpha = 0.65 if rms <= self.noise_floor_rms * 2.2 else 0.90
-            self.noise_floor_rms = max(35.0, alpha * self.noise_floor_rms + (1.0 - alpha) * rms)
+            # Guard against speaker tails/speech during calibration inflating floor or PSD
+            if rms > max_calib * 1.6 and self._settled_noise_frames >= 2:
+                return self.noise_floor_rms
+            alpha = 0.65 if capped_rms <= self.noise_floor_rms * 2.0 else 0.88
+            self.noise_floor_rms = min(max_calib, max(35.0, alpha * self.noise_floor_rms + (1.0 - alpha) * capped_rms))
             if self.noise_psd is not None and len(self.noise_psd) == len(psd):
                 self.noise_psd = alpha * self.noise_psd + (1.0 - alpha) * psd
+        self._settled_noise_frames += 1
         return self.noise_floor_rms
 
     def _filter_and_spectrum(self, chunk: np.ndarray) -> Tuple[np.ndarray, float, np.ndarray]:
@@ -226,50 +234,77 @@ class StreamingBandpassVAD:
 
         if not self._initialized_floor:
             self.noise_floor_rms = min(max(rms, 40.0), max(self.profile.min_rms_floor * 2.0, 260.0))
-            self.noise_psd = psd.copy()
+            if rms <= max(self.profile.min_rms_floor * 3.0, 350.0):
+                self.noise_psd = psd.copy()
+                self._settled_noise_frames = 1
             self._initialized_floor = True
+
+        # Measure foreground spectral innovation only once noise_psd has settled on >= 3 non-speech frames
+        # so onset speech frames on uncalibrated VAD are never masked by their own spectrum
+        if self._settled_noise_frames >= 3 and self.noise_psd is not None and len(self.noise_psd) == len(psd):
+            excess_psd = np.maximum(psd - 1.35 * self.noise_psd, 0.0)
+            noise_core_energy = float(np.sum(self.noise_psd[core_mask]) + 1e-9) if np.any(core_mask) else total_energy
+            excess_core_energy = float(np.sum(excess_psd[core_mask])) if np.any(core_mask) else float(np.sum(excess_psd))
+            excess_ratio = float(np.sqrt(max(excess_core_energy, 0.0) / max(noise_core_energy, 1e-9)))
+        else:
+            excess_ratio = 999.0
 
         prof = self.profile
         eff_floor = max(self.noise_floor_rms, prof.min_rms_floor / prof.trigger_mult)
         ratio = rms / max(eff_floor, 1.0)
         snr_db = float(20.0 * np.log10(max(ratio, 1e-3)))
 
+        has_spectral_innovation = excess_ratio >= 0.32
+
         if in_speech:
             # Gentler keep-alive criteria to bridge short nasal/stop consonant gaps inside words
-            is_speech = (rms > max(eff_floor * prof.keep_mult, prof.min_rms_floor * 0.72)) and (
-                core_ratio >= prof.core_ratio_min * 0.72
+            is_speech = (
+                rms > max(eff_floor * prof.keep_mult, prof.min_rms_floor * 0.72)
+                and core_ratio >= prof.core_ratio_min * 0.72
+                and (has_spectral_innovation or ratio >= prof.trigger_mult * 1.15)
             )
         else:
-            # Strict onset gate: must beat ambient floor AND show harmonic/speech-band dominance
-            is_strong_burst = ratio >= (prof.trigger_mult * 1.45) and core_ratio >= prof.core_ratio_min * 0.85
+            # Strict onset gate: must beat ambient floor, show spectral excess above room PSD, and speech dominance
+            is_strong_burst = (
+                ratio >= (prof.trigger_mult * 1.45)
+                and core_ratio >= prof.core_ratio_min * 0.85
+                and has_spectral_innovation
+            )
             is_tonal_speech = (
                 ratio >= prof.trigger_mult
                 and rms >= prof.min_rms_floor
                 and sfm <= prof.sfm_max
                 and core_ratio >= prof.core_ratio_min
+                and has_spectral_innovation
             )
             is_speech = bool(is_strong_burst or is_tonal_speech)
 
         # Adaptive asymmetric noise floor tracking on non-speech frames
         if not is_speech:
-            # Never let quiet harmonic speech below min_rms_floor creep the ambient noise floor upward
+            # Never let quiet harmonic speech (with real foreground innovation) creep the floor upward
             looks_tonal_voice = (
                 sfm <= prof.sfm_max
                 and core_ratio >= prof.core_ratio_min
                 and ratio >= 1.25
+                and has_spectral_innovation
             )
             if not looks_tonal_voice:
                 # Fast adaptation downward when room quiets; cautious adaptation upward against gradual noise rise
-                if rms < self.noise_floor_rms:
+                if rms < self.noise_floor_rms * 0.85:
+                    alpha = 0.72
+                elif rms < self.noise_floor_rms:
                     alpha = 0.84
-                elif ratio < prof.trigger_mult * 1.15:
-                    alpha = 0.93
+                elif ratio < prof.trigger_mult * 1.15 or not has_spectral_innovation:
+                    alpha = 0.90 if not has_spectral_innovation else 0.93
                 else:
                     alpha = 0.985
                 self.noise_floor_rms = max(35.0, alpha * self.noise_floor_rms + (1.0 - alpha) * rms)
                 if self.noise_psd is not None and len(self.noise_psd) == len(psd):
-                    psd_alpha = 0.92 if rms < self.noise_floor_rms * 1.5 else 0.98
+                    psd_alpha = 0.90 if rms < self.noise_floor_rms * 1.5 else 0.96
                     self.noise_psd = psd_alpha * self.noise_psd + (1.0 - psd_alpha) * psd
+                else:
+                    self.noise_psd = psd.copy()
+                self._settled_noise_frames += 1
 
         return is_speech, rms, self.noise_floor_rms, snr_db, sfm
 
@@ -398,8 +433,8 @@ class SpeechEnhancer:
             nr_raw = (np.asarray(noise_ref_int16, dtype=np.float32).reshape(-1) - float(np.mean(noise_ref_int16))) / 32768.0
             noise_ref_flt = self._band_condition(nr_raw)
 
-        if light_only or self.profile.name == "quiet":
-            cleaned = self._wiener_spectral_denoise(filtered, noise_ref_flt) if self.profile.prop_decrease > 0.5 else filtered
+        if light_only or self.profile.name == "quiet" or self.profile.prop_decrease <= 0.5:
+            cleaned = filtered
         elif _HAS_NOISEREDUCE and len(filtered) >= 1024:
             try:
                 nr = importlib.import_module("noisereduce")
@@ -438,12 +473,13 @@ class SpeechEnhancer:
 
 # Context-safe ASR homophone / noisy mishearing repair table
 _ASR_PHRASE_FIXES = (
-    # "search bar" frequently misheard as "charge bar", "church bar", "such bar", "ছার্চ বার"
+    # "search bar" frequently misheard as "charge bar", "church bar", "such bar", "ছার্চ বার", "সার্চ ভার"
     (re.compile(r"\b(?:charge|church|such|shirt|sarch)\s+bar\b", re.IGNORECASE), "search bar"),
-    (re.compile(r"(?:ছার্চ\s*বার|চার্জ\s*বার|সার্চবার)"), "সার্চ বার"),
-    # "youtube" misheard as "you tube" / "u tube" / "ইউ টুব"
+    (re.compile(r"(?:ছার্চ\s*বার|চার্জ\s*বার|সার্চ\s*ভার|চার্চ\s*বার|সার্স\s*বার|সার্চবার)"), "সার্চ বার"),
+    (re.compile(r"(?:অ্যাড্রেসবার|এড্রেস\s*বার|আড্রেস\s*বার)"), "অ্যাড্রেস বার"),
+    # "youtube" misheard as "you tube" / "u tube" / "ইউ টুব" / "ইয়ুটিউব"
     (re.compile(r"\b(?:you\s+tube|u\s+tube)\b", re.IGNORECASE), "youtube"),
-    (re.compile(r"ইউ\s+টিউব|ইউ\s+টুব"), "ইউটিউব"),
+    (re.compile(r"(?:ইউ\s+টিউব|ইউ\s+টুব|ইয়ুটিউব|ইয়ুটিউব|ইউটিউভ)"), "ইউটিউব"),
     # "telegram" misheard as "tell a gram" / "daily gram" / "টেলি গ্রাম"
     (re.compile(r"\b(?:tell\s+a\s+gram|daily\s+gram|tele\s+gram)\b", re.IGNORECASE), "telegram"),
     (re.compile(r"টেলি\s+গ্রাম"), "টেলিগ্রাম"),
@@ -457,13 +493,41 @@ _ASR_PHRASE_FIXES = (
         re.compile(r"\bwhat(?:'s|s)?\s+up\b(?=.{0,35}(?:খোলো|মেসেজ|সার্চ|লিখ|পাঠাও|কল))", re.IGNORECASE),
         "whatsapp",
     ),
-    (re.compile(r"(?:হোয়াটস\s+অ্যাপ|ওয়াসআপ|হোয়াটসাপ)"), "হোয়াটসঅ্যাপ"),
-    # "chrome" / "google" domain phrasing fixes
+    (re.compile(r"(?:হোয়াটস\s+অ্যাপ|হোয়াটস\s+অ্যাপ|ওয়াসআপ|হোয়াটসাপ|হোয়াটসাপ|হোয়াটসঅ্যাপ)"), "হোয়াটসঅ্যাপ"),
+    # "chrome" / "google" / "gmail" domain phrasing fixes
     (
         re.compile(r"\b(?:go\s+girl|goo\s+gol)\b(?=.{0,35}(?:search|open|chrome|খোলো|সার্চ|যাও))", re.IGNORECASE),
         "google",
     ),
+    (re.compile(r"(?:গুগল\s+ক্রম|\bgoogle\s+chrome\b)", re.IGNORECASE), "google chrome"),
+    (re.compile(r"(?:ক্রোম|ক্রম)(?=.{0,25}(?:খোলো|খুলো|ওপেন|সার্চ|যাও|এ))"), "ক্রোম"),
+    (re.compile(r"(?:জি\s+মেইল|জিমেল|গিমেল)"), "জিমেইল"),
     (re.compile(r"\bvoice\s+mate\b", re.IGNORECASE), "voicemate"),
+    # Multi-browser & multi-platform repairs ("edge", "firefox", "daraz", "github", "facebook", "wikipedia")
+    (re.compile(r"(?:দরজ|দরাজ|ডারাজ|দা\s+রাজ)(?=.{0,25}(?:খোলো|খুলো|ওপেন|সার্চ|এ|তে|যান|যাও))"), "দারাজ"),
+    (re.compile(r"\b(?:daraaz|daraj|the\s+raj)\b(?=.{0,25}\b(?:open|search|khulo|kholo|e|in)\b)", re.IGNORECASE), "daraz"),
+    (re.compile(r"\bfire\s+fox\b", re.IGNORECASE), "firefox"),
+    (re.compile(r"(?:ফায়ার\s+ফক্স|ফায়ার\s+ফক্স)"), "ফায়ারফক্স"),
+    (re.compile(r"(?:এইজ|এডস|অ্যাজ|এইচ)(?=\s*(?:খোলো|খুলো|ওপেন|এ|তে))"), "এজ"),
+    (re.compile(r"\b(?:age|h)\b(?=\s+(?:open|browser|khulo|kholo)\b)", re.IGNORECASE), "edge"),
+    (re.compile(r"\bgit\s+hub\b", re.IGNORECASE), "github"),
+    (re.compile(r"(?:গিট\s+হাব|গিথাব|গিট\s+হাফ)"), "গিটহাব"),
+    (re.compile(r"\bface\s+book\b", re.IGNORECASE), "facebook"),
+    (re.compile(r"(?:ফেস\s+বুক|পেইসবুক|ফেসবুক)"), "ফেসবুক"),
+    (re.compile(r"\bwiki\s+pedia\b", re.IGNORECASE), "wikipedia"),
+    (re.compile(r"(?:উইকি\s+পিডিয়া|উইকি\s+পিডিয়া)"), "উইকিপিডিয়া"),
+    # Local PC / Explorer / Drive / Page Navigation fixes
+    (re.compile(r"\b(?:this\s+piece|dis\s+pc|thispc)\b", re.IGNORECASE), "this pc"),
+    (re.compile(r"(?:দিস\s+পিছি|থিস\s+পিসি|ডিস\s+পিসি|দিস\s+পি\s+সি)"), "দিস পিসি"),
+    (re.compile(r"(?:ফল্ডার|পোল্ডার|হোল্ডার)(?=\s*(?:এ|তে|ঢুকো|খোলো|খুলো|ওপেন))"), "ফোল্ডার"),
+    (re.compile(r"(?:ধুকো|দুকো|টুকো|থুকো)(?=$|\s)"), "ঢুকো"),
+    (re.compile(r"(?:ড্রাইব|ড্রাইভের)(?=\s*(?:এ|তে|ঢুকো|খোলো|খুলো|ওপেন|$))"), "ড্রাইভ"),
+    (re.compile(r"\b([a-h])-drive\b", re.IGNORECASE), r"\1 drive"),
+    (re.compile(r"(?:পেইস\s*ডাউন|পেশ\s*ডাউন|পেইজ\s*ডাউন|পেজ\s*দাম)"), "পেজ ডাউন"),
+    (re.compile(r"(?:পেইস\s*আপ|পেইজ\s*আপ)"), "পেজ আপ"),
+    (re.compile(r"\bpage\s+town\b", re.IGNORECASE), "page down"),
+    (re.compile(r"(?:স্ক্রোল|ইস্ক্রল)\s*(আপ|ডাউন)"), r"স্ক্রল \1"),
+    (re.compile(r"(?:টাইটেল\s+অনুজায়ী|তাইটেল\s+অনুযায়ী|টাইটেল\s+অনুজায়ি)"), "টাইটেল অনুযায়ী"),
 )
 
 
@@ -472,7 +536,7 @@ def normalize_asr_transcript(text: str, is_typing_mode: bool = False) -> str:
     Repairs high-frequency noisy ASR mishearings on Bengali/Banglish/English commands.
     Leaves free dictation unmodified when is_typing_mode is True.
     """
-    cleaned = re.sub(r"\s+", " ", (text or "")).strip()
+    cleaned = re.sub(r"\s+", " ", unicodedata.normalize("NFC", text or "")).strip()
     if not cleaned or is_typing_mode:
         return cleaned
     for pattern, repl in _ASR_PHRASE_FIXES:

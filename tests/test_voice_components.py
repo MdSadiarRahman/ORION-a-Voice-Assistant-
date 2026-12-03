@@ -390,6 +390,124 @@ class TestVoiceComponents(unittest.TestCase):
         self.assertGreaterEqual(hits, 8)
         self.assertLess(vad.noise_floor_rms, baseline_floor * 1.5)
 
+    def test_vad_rejects_steady_750hz_whine_and_calibrates_past_startup_zeros(self):
+        sr_hz = 16000
+        frame_len = int(sr_hz * 0.03)
+        vad = StreamingBandpassVAD(sample_rate=sr_hz, mode="auto")
+        t = np.arange(frame_len, dtype=np.float32) / sr_hz
+
+        # Steady 750Hz laptop coil/fan buzz inside speech band (sfm ~0.02)
+        steady_whine = (420.0 * np.sin(2.0 * np.pi * 750.0 * t)).astype(np.int16)
+        for _ in range(10):
+            vad.calibrate_frame(steady_whine)
+
+        false_hits = sum(1 for _ in range(12) if vad.evaluate_frame(steady_whine, in_speech=False)[0])
+        self.assertEqual(false_hits, 0)
+
+        # Actual user voice harmonics layered over the 750Hz steady buzz must trigger speech
+        voice_over_whine = (
+            steady_whine.astype(np.float32)
+            + 900.0 * np.sin(2.0 * np.pi * 240.0 * t)
+            + 700.0 * np.sin(2.0 * np.pi * 1100.0 * t)
+            + 500.0 * np.sin(2.0 * np.pi * 2200.0 * t)
+        ).astype(np.int16)
+        voice_hits = sum(1 for _ in range(6) if vad.evaluate_frame(voice_over_whine, in_speech=False)[0])
+        self.assertGreaterEqual(voice_hits, 4)
+
+        # Calibration ignores MME startup zero-frames when real room noise follows
+        sd_mic = SoundDeviceMicrophone(sample_rate=sr_hz, chunk_duration=0.03, noise_mode="auto")
+        zero_chunk = np.zeros(frame_len, dtype=np.int16)
+        room_chunk = (320.0 * np.sin(2.0 * np.pi * 750.0 * t)).astype(np.int16)
+        for _ in range(3):
+            sd_mic.audio_queue.put(zero_chunk)
+        for _ in range(10):
+            sd_mic.audio_queue.put(room_chunk)
+        floor = sd_mic.calibrate_ambient(duration=0.15)
+        self.assertGreater(floor, 120.0)
+
+    def test_light_fallback_differs_from_wiener_and_banglish_stt_arbitration(self):
+        sr_hz = 16000
+        rng = np.random.default_rng(9)
+        t = np.arange(sr_hz, dtype=np.float32) / sr_hz
+        noisy = np.clip(
+            700.0 * np.sin(2.0 * np.pi * 350.0 * t) + rng.normal(0, 450.0, sr_hz),
+            -32767,
+            32767,
+        ).astype(np.int16)
+
+        enhancer = SpeechEnhancer(sample_rate=sr_hz, mode="auto")
+        light_pcm, _ = enhancer.enhance(noisy, light_only=True)
+        wiener_pcm, _ = enhancer.enhance(noisy, light_only=False)
+        self.assertFalse(np.array_equal(light_pcm, wiener_pcm))
+
+        # High-confidence non-command Bengali gibberish ("পেইস দাম", 0.84) still checks en-US and picks "page down"
+        rec = VoiceRecognizerHelper(
+            on_result=lambda _: None,
+            on_error=lambda _: None,
+            language="bn-BD",
+            bilingual_auto=True,
+        )
+        dummy_audio = sr.AudioData(b"\x01\x00" * 1600, 16000, 2)
+        raw_audio = sr.AudioData(b"\x02\x00" * 1600, 16000, 2)
+        mock_sr = Mock()
+        mock_sr.recognize_google.side_effect = [
+            {"alternative": [{"transcript": "পেইস দাম", "confidence": 0.84}]},
+            {"alternative": [{"transcript": "page down", "confidence": 0.90}]},
+        ]
+        self.assertEqual(rec._recognize_audio_smart(mock_sr, dummy_audio, raw_fallback=raw_audio), "page down")
+
+        # Misrecognized weak primary recovers on light_only raw_fallback
+        mock_sr_fb = Mock()
+        mock_sr_fb.recognize_google.side_effect = [
+            {"alternative": [{"transcript": "ফেল তাম", "confidence": 0.62}]},
+            {"alternative": [{"transcript": "fell down", "confidence": 0.58}]},
+            {"alternative": [{"transcript": "দরজ খোলো", "confidence": 0.88}]},
+        ]
+        self.assertEqual(
+            rec._recognize_audio_smart(mock_sr_fb, dummy_audio, raw_fallback=raw_audio),
+            "দারাজ খোলো",
+        )
+
+        # Expanded Banglish/Bengali ASR homophone normalization (preserving typing mode)
+        self.assertEqual(normalize_asr_transcript("দিস পিছি ধুকো"), "দিস পিসি ঢুকো")
+        self.assertEqual(normalize_asr_transcript("পেইজ ডাউন"), "পেজ ডাউন")
+        self.assertEqual(normalize_asr_transcript("age open"), "edge open")
+        self.assertEqual(normalize_asr_transcript("দরজ খোলো", is_typing_mode=True), "দরজ খোলো")
+
+    def test_calibration_spike_cap_and_toggle_voice_interrupts_tts(self):
+        from src.agent_service import AgentService
+
+        sr_hz = 16000
+        frame_len = int(sr_hz * 0.03)
+        t = np.arange(frame_len, dtype=np.float32) / sr_hz
+        vad = StreamingBandpassVAD(sample_rate=sr_hz, mode="auto")
+        loud_spike = (1000.0 * np.sin(2.0 * np.pi * 500.0 * t)).astype(np.int16)
+        for _ in range(8):
+            vad.calibrate_frame(loud_spike)
+        self.assertLessEqual(vad.noise_floor_rms, 240.0)
+
+        normal_voice = (600.0 * np.sin(2.0 * np.pi * 240.0 * t) + 450.0 * np.sin(2.0 * np.pi * 950.0 * t)).astype(np.int16)
+        self.assertTrue(vad.evaluate_frame(normal_voice, in_speech=False)[0])
+
+        svc = AgentService.__new__(AgentService)
+        svc.is_running = True
+        svc.is_listening = False
+        svc.is_speaking = True
+        svc._voice_muted = False
+        svc.on_state_change = None
+        svc.tts = Mock()
+        svc.tts.is_speaking = True
+        svc.recognizer = Mock()
+        svc.recognizer.is_listening = False
+        svc._notify_state = Mock()
+
+        res = svc.toggle_voice()
+        self.assertTrue(res)
+        svc.tts.stop_speaking.assert_called_once()
+        svc.recognizer.start_listening.assert_called_once()
+        self.assertFalse(svc._voice_muted)
+        self.assertTrue(svc.is_listening)
+
 
 if __name__ == "__main__":
     unittest.main()

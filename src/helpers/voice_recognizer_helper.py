@@ -33,10 +33,21 @@ from src.helpers.audio_noise_processor import (
 )
 
 _DOMAIN_COMMAND_HINTS = (
-    "youtube", "google", "whatsapp", "telegram", "chrome", "search bar",
+    "youtube", "google", "whatsapp", "telegram", "chrome", "edge", "firefox", "brave",
+    "daraz", "facebook", "github", "wikipedia", "amazon", "linkedin", "chatgpt",
+    "gmail", "email", "search bar", "address bar", "this pc", "my computer", "drive",
+    "downloads", "desktop", "documents", "folder", "file", "page up", "page down",
+    "go to top", "go to bottom", "scroll up", "scroll down", "new tab", "close tab",
+    "next tab", "previous tab", "zoom in", "zoom out", "find in page", "parent folder",
     "play", "pause", "stop", "open", "close", "weather", "battery", "pdf", "docx",
-    "ইউটিউব", "গুগল", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ", "টেলিগ্রাম", "ক্রোম",
-    "সার্চ", "প্লে", "চালাও", "খোলো", "বন্ধ", "আবহাওয়া", "ব্যাটারি", "হ্যাঁ", "না",
+    "khulo", "kholo", "dhuko", "lekho", "likho", "koro", "jao", "jau", "upore", "niche",
+    "send", "sent", "title", "window", "tab", "recalibrate",
+    "ইউটিউব", "গুগল", "হোয়াটসঅ্যাপ", "হোয়াটসঅ্যাপ", "টেলিগ্রাম", "ক্রোম", "জিমেইল",
+    "দারাজ", "গিটহাব", "ফেসবুক", "উইকিপিডিয়া", "উইকিপিডিয়া", "দিস পিসি", "ড্রাইভ",
+    "ডাউনলোড", "ডেক্সটপ", "ডেস্কটপ", "ফোল্ডার", "ফাইল", "পেজ আপ", "পেজ ডাউন",
+    "স্ক্রল", "সার্চ", "প্লে", "চালাও", "খোলো", "খুলো", "ঢুকো", "লেখো", "লিখো",
+    "বন্ধ", "আবহাওয়া", "আবহাওয়া", "ব্যাটারি", "সময়", "সময়", "তারিখ", "উপরে", "নিচে",
+    "পাঠাও", "টাইটেল", "উইন্ডো", "ট্যাব", "জুম", "মুছে", "হ্যাঁ", "না",
 )
 
 
@@ -169,29 +180,38 @@ class SoundDeviceMicrophone:
         except Exception:
             pass
 
-    def calibrate_ambient(self, duration: float = 0.35, stop_checker: Optional[Callable[[], bool]] = None) -> float:
-        """Measures short room-noise baseline using quietest bandpass frames so transient speech does not inflate the floor."""
+    def calibrate_ambient(self, duration: float = 0.30, stop_checker: Optional[Callable[[], bool]] = None) -> float:
+        """Measures steady room-noise baseline using quietest settled bandpass frames (skipping startup/speech spikes)."""
         calib_start = time.time()
         collected = []
         while time.time() - calib_start < duration:
             if stop_checker and stop_checker():
                 break
             try:
-                chunk = self.audio_queue.get(timeout=0.08)
+                chunk = self.audio_queue.get(timeout=0.06)
                 arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
                 if len(arr) > 0:
                     _, frame_rms, _ = self.vad._filter_and_spectrum(arr)
-                    collected.append((frame_rms, chunk))
+                    # Ignore hardware startup zero-frames when settled frames arrive
+                    if frame_rms >= 5.0 or len(collected) == 0:
+                        collected.append((frame_rms, chunk))
             except queue.Empty:
                 continue
 
         if collected:
-            if len(collected) >= 4:
-                collected.sort(key=lambda item: item[0])
-                keep_n = max(2, int(len(collected) * 0.65))
-                selected = [c for _, c in collected[:keep_n]]
+            # Drop first 3 frames when stream just opened to avoid Windows MME wakeup transient
+            settled = collected[3:] if len(collected) >= 9 else collected
+            non_spike = [item for item in settled if item[0] <= 450.0]
+            pool = non_spike if len(non_spike) >= 3 else settled
+            pool.sort(key=lambda item: item[0])
+            if len(pool) >= 5:
+                # Use trimmed 15th-45th percentile so neither startup zeros nor stray speech/echo inflate floor
+                lo = max(0, int(len(pool) * 0.15))
+                hi = max(lo + 2, int(len(pool) * 0.45))
+                selected = [c for _, c in pool[lo:hi]]
             else:
-                selected = [c for _, c in collected]
+                selected = [c for _, c in pool]
+            self.vad.reset_state(reset_floor=True)
             for chunk in selected:
                 self.vad.calibrate_frame(chunk)
 
@@ -215,12 +235,12 @@ class SoundDeviceMicrophone:
             while is_speaking_checker and is_speaking_checker() and not stop_checker():
                 time.sleep(0.06)
             # Acoustic cooldown delay while draining loudspeaker reverberation tail
-            cooldown_end = time.time() + 0.55
+            cooldown_end = time.time() + 0.22
             while time.time() < cooldown_end and not stop_checker():
                 if is_speaking_checker and is_speaking_checker():
-                    cooldown_end = time.time() + 0.55
+                    cooldown_end = time.time() + 0.22
                 self.drain()
-                time.sleep(0.05)
+                time.sleep(0.04)
             self.drain()
             self.is_muted = False
             self.vad.reset_state(reset_floor=False)
@@ -230,7 +250,7 @@ class SoundDeviceMicrophone:
         # Quick baseline calibration only on startup or explicit user recalibration
         if self._needs_recalibration:
             self.drain()
-            self.calibrate_ambient(duration=0.35, stop_checker=stop_checker)
+            self.calibrate_ambient(duration=0.28, stop_checker=stop_checker)
 
         eff_silence = float(silence_limit if silence_limit is not None else self.vad.profile.silence_limit_sec)
 
@@ -405,15 +425,38 @@ class VoiceRecognizerHelper:
         self._listen_thread.start()
 
     @staticmethod
-    def _score_candidate(transcript: str, confidence: Optional[float], is_primary: bool) -> float:
+    def _has_command_signal(transcript: str) -> bool:
+        """Returns True when normalized transcript looks like a recognizable VoiceMate command."""
         text_lower = (transcript or "").lower().strip()
+        if not text_lower:
+            return False
+        if any(hint in text_lower for hint in _DOMAIN_COMMAND_HINTS):
+            return True
+        try:
+            from src.helpers.workflow_utils import is_standalone_command_barge_in, parse_scroll_command
+            if parse_scroll_command(text_lower) is not None or is_standalone_command_barge_in(text_lower):
+                return True
+        except Exception:
+            pass
+        return False
+
+    @classmethod
+    def _score_candidate(
+        cls,
+        transcript: str,
+        confidence: Optional[float],
+        is_primary: bool,
+        is_typing: bool = False,
+    ) -> float:
+        norm_txt = normalize_asr_transcript(transcript or "", is_typing_mode=is_typing)
+        text_lower = norm_txt.lower().strip()
         if not text_lower:
             return -1.0
         base = float(confidence) if confidence is not None else 0.72
         if is_primary:
             base += 0.02
-        if any(hint in text_lower for hint in _DOMAIN_COMMAND_HINTS):
-            base += 0.06
+        if not is_typing and cls._has_command_signal(text_lower):
+            base += 0.12
         if len(text_lower) < 2:
             base -= 0.15
         return base
@@ -423,9 +466,11 @@ class VoiceRecognizerHelper:
         recognizer,
         audio_data,
         lang: str,
+        is_typing: bool = False,
     ) -> Tuple[Optional[str], Optional[float], bool]:
         """
         Queries free Google Web Speech (no user API key needed) with show_all=True.
+        Ranks alternatives using normalized domain signals + acoustic confidence.
         Returns: (best_transcript, confidence, network_ok)
         """
         import speech_recognition as sr
@@ -450,7 +495,7 @@ class VoiceRecognizerHelper:
         best_txt: Optional[str] = None
         best_conf: Optional[float] = None
         best_score = -1.0
-        for item in alts[:4]:
+        for item in alts[:6]:
             if not isinstance(item, dict):
                 continue
             cand = (item.get("transcript") or "").strip()
@@ -458,9 +503,7 @@ class VoiceRecognizerHelper:
                 continue
             conf_raw = item.get("confidence")
             conf = float(conf_raw) if isinstance(conf_raw, (int, float)) else None
-            score = (conf if conf is not None else 0.72) + (
-                0.04 if any(h in cand.lower() for h in _DOMAIN_COMMAND_HINTS) else 0.0
-            )
+            score = self._score_candidate(cand, conf, is_primary=True, is_typing=is_typing)
             if score > best_score:
                 best_score = score
                 best_txt = cand
@@ -513,21 +556,32 @@ class VoiceRecognizerHelper:
     def _recognize_audio_smart(self, recognizer, audio_data, raw_fallback=None) -> Optional[str]:
         """
         Multi-stage zero-API-key recognition pipeline:
-          1. Primary language Google Web Speech with show_all=True confidence scoring
-          2. Smart bilingual English/Bengali arbitration when primary misses or has low confidence
-          3. Gentle raw-filtered fallback retry if spectral denoising suppressed unusual speech
+          1. Primary language Google Web Speech with show_all=True normalized command scoring
+          2. Smart bilingual English/Bengali arbitration whenever primary misses, lacks high confidence,
+             or doesn't normalize into a recognizable command (catches Banglish misheard as Bengali)
+          3. Un-gated bandpass fallback retry when spectral denoising suppressed weak consonants
           4. Optional offline faster-whisper / Vosk fallback when offline
         """
         primary_lang = self.language or "bn-BD"
         secondary_lang = "en-US" if primary_lang.lower().startswith("bn") else "bn-BD"
+        is_typing = bool(self.is_typing_checker()) if self.is_typing_checker else False
 
-        def _run_pass(aud, tag: str) -> Tuple[Optional[str], bool]:
-            p_txt, p_conf, p_net_ok = self._google_query_best(recognizer, aud, primary_lang)
+        def _run_pass(aud, tag: str) -> Tuple[Optional[str], Optional[float], float, bool, bool]:
+            p_txt, p_conf, p_net_ok = self._google_query_best(
+                recognizer, aud, primary_lang, is_typing=is_typing
+            )
             if not p_net_ok:
-                return None, False
+                return None, None, -1.0, False, False
+
+            p_norm = normalize_asr_transcript(p_txt or "", is_typing_mode=is_typing)
+            p_cmd = (not is_typing) and self._has_command_signal(p_norm)
+            p_score = self._score_candidate(p_norm, p_conf, is_primary=True, is_typing=is_typing)
 
             need_secondary = self.bilingual_auto and (
-                not p_txt or (p_conf is not None and p_conf < 0.78)
+                not p_txt
+                or p_conf is None
+                or p_conf < 0.88
+                or (not is_typing and not p_cmd)
             )
             if not need_secondary or secondary_lang == primary_lang:
                 if p_txt:
@@ -536,22 +590,25 @@ class VoiceRecognizerHelper:
                         "lang": primary_lang,
                         "confidence": p_conf,
                     }
-                return p_txt, True
+                return p_txt, p_conf, p_score, p_cmd, True
 
-            s_txt, s_conf, s_net_ok = self._google_query_best(recognizer, aud, secondary_lang)
+            s_txt, s_conf, s_net_ok = self._google_query_best(
+                recognizer, aud, secondary_lang, is_typing=is_typing
+            )
             if not s_net_ok and not p_txt:
-                return None, False
+                return None, None, -1.0, False, False
 
-            p_score = self._score_candidate(p_txt or "", p_conf, is_primary=True)
-            s_score = self._score_candidate(s_txt or "", s_conf, is_primary=False)
+            s_norm = normalize_asr_transcript(s_txt or "", is_typing_mode=is_typing)
+            s_cmd = (not is_typing) and self._has_command_signal(s_norm)
+            s_score = self._score_candidate(s_norm, s_conf, is_primary=False, is_typing=is_typing)
 
-            if s_txt and (not p_txt or s_score > p_score + 0.03):
+            if s_txt and (not p_txt or s_score > p_score + 0.02):
                 self._last_recognition_info = {
                     "engine": f"google:{tag}",
                     "lang": secondary_lang,
                     "confidence": s_conf,
                 }
-                return s_txt, True
+                return s_txt, s_conf, s_score, s_cmd, True
 
             if p_txt:
                 self._last_recognition_info = {
@@ -559,11 +616,22 @@ class VoiceRecognizerHelper:
                     "lang": primary_lang,
                     "confidence": p_conf,
                 }
-            return p_txt, True
+            return p_txt, p_conf, p_score, p_cmd, True
 
-        text, net_ok = _run_pass(audio_data, "denoised")
-        if not text and net_ok and raw_fallback is not None:
-            text, net_ok = _run_pass(raw_fallback, "raw_bandpass")
+        text, conf, score, is_cmd, net_ok = _run_pass(audio_data, "denoised")
+        should_try_raw = (
+            net_ok
+            and raw_fallback is not None
+            and (
+                not text
+                or (not is_typing and not is_cmd and (conf is None or conf < 0.78))
+            )
+        )
+        if should_try_raw:
+            fb_text, fb_conf, fb_score, fb_cmd, fb_net_ok = _run_pass(raw_fallback, "raw_bandpass")
+            net_ok = net_ok or fb_net_ok
+            if fb_text and (not text or fb_score > score + 0.02 or (fb_cmd and not is_cmd)):
+                text = fb_text
 
         if not text:
             text = self._try_offline_engines(recognizer, audio_data)
@@ -571,7 +639,6 @@ class VoiceRecognizerHelper:
         if not text:
             return None
 
-        is_typing = bool(self.is_typing_checker()) if self.is_typing_checker else False
         return normalize_asr_transcript(text, is_typing_mode=is_typing)
 
     def _listen_loop(self, session_seq: Optional[int] = None):
@@ -637,17 +704,23 @@ class VoiceRecognizerHelper:
                 continue
 
             if use_sd and local_sd_mic and local_sd_mic.is_muted:
-                cooldown_end = time.time() + 0.55
+                cooldown_end = time.time() + 0.22
                 while time.time() < cooldown_end and not _should_stop():
                     if self.is_speaking_checker and self.is_speaking_checker():
                         break
                     local_sd_mic.drain()
-                    time.sleep(0.05)
+                    time.sleep(0.04)
                 if self.is_speaking_checker and self.is_speaking_checker():
                     continue
                 local_sd_mic.drain()
                 local_sd_mic.is_muted = False
                 local_sd_mic.vad.reset_state(reset_floor=False)
+
+            if use_sd and local_sd_mic and local_sd_mic._needs_recalibration and not _should_stop():
+                local_sd_mic.drain()
+                local_sd_mic.calibrate_ambient(duration=0.30, stop_checker=_should_stop)
+                if _should_stop() or (self.is_speaking_checker and self.is_speaking_checker()):
+                    continue
 
             if not ready_announced and self.on_ready:
                 try:
@@ -691,7 +764,15 @@ class VoiceRecognizerHelper:
                     stt_elapsed = time.time() - stt_t0
                     if text:
                         ready_announced = False
+                        cmd_t0 = time.time()
                         self.on_result(text)
+                        if (
+                            use_sd
+                            and local_sd_mic
+                            and (time.time() - cmd_t0 > 0.25)
+                            and not (self.is_typing_checker and self.is_typing_checker())
+                        ):
+                            local_sd_mic.drain()
                     elif use_sd and local_sd_mic and stt_elapsed > 1.2:
                         local_sd_mic.drain()
 

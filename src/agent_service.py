@@ -149,13 +149,15 @@ class AgentService:
         self.is_running = True
         self._voice_muted = False
         self.is_listening = True
-        self.speak("ভয়েস মেট সক্রিয় আছে। আমি আপনার কথা শুনছি...", start_listening_after=True)
+        if hasattr(self.tts, "prewarm_async"):
+            self.tts.prewarm_async()
+        # Start microphone speech recognizer immediately alongside greeting
+        self.recognizer.start_listening()
+        self.speak("ভয়েস মেট প্রস্তুত, বলুন।", start_listening_after=True)
         
         # Start battery monitoring
         BatteryHelper.start_monitoring(self.speak, interval_seconds=60)
         
-        # Start microphone speech recognizer
-        self.recognizer.start_listening()
         try:
             from src.helpers.app_helper import AppHelper
             AppHelper.warm_cache_async()
@@ -174,12 +176,20 @@ class AgentService:
         self._notify_state("অ্যাসিস্ট্যান্ট বন্ধ করা হয়েছে")
 
     def toggle_voice(self) -> bool:
-        """Toggles active microphone speech listening on or off."""
+        """Toggles active microphone speech listening on or off (interrupting active TTS cleanly)."""
         if not self.is_running:
             self.start()
             return bool(self.is_running and not self._voice_muted and self.recognizer.is_listening)
+        if not self._voice_muted and self._check_is_speaking():
+            if self.tts:
+                self.tts.stop_speaking()
+            self.is_speaking = False
+            self.recognizer.start_listening()
+            self.is_listening = True
+            self._notify_state("আমি শুনছি...")
+            return True
         currently_active = (not self._voice_muted) and (
-            self.is_listening or self.is_speaking or self.recognizer.is_listening
+            self.is_listening or self.recognizer.is_listening
         )
         if currently_active:
             self._voice_muted = True

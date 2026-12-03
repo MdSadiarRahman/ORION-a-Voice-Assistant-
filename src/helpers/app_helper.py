@@ -267,6 +267,18 @@ class AppHelper:
         if not AppPreferenceHelper.is_app_allowed(target):
             return "দুঃখিত, এই অ্যাপটি ওপেন করার অনুমতি দেওয়া হয়নি।"
 
+        # Fast-path built-in Windows tools/URIs before cold StartApps PowerShell scan completes
+        fast_builtin_keys = {
+            "notepad", "নোটপ্যাড", "calculator", "ক্যালকুলেটর", "হিসাব",
+            "cmd", "কমান্ড", "paint", "পেইন্ট", "explorer", "ফাইল",
+            "মাই কম্পিউটার", "settings", "সেটিংস", "camera", "ক্যামেরা",
+            "store", "প্লে স্টোর", "স্টোর", "gallery", "গ্যালারি",
+        }
+        if (target in fast_builtin_keys or raw_target in fast_builtin_keys) and not cls._apps_cache:
+            for key in (target, raw_target):
+                if key in cls.COMMON_WINDOWS_APPS and cls._launch_target(cls.COMMON_WINDOWS_APPS[key]):
+                    return f"{app_name_or_target} ওপেন করা হচ্ছে"
+
         # 1. Search all installed applications first (StartApps / Store / Desktop / Start Menu)
         all_apps = cls.get_all_installed_apps()
 

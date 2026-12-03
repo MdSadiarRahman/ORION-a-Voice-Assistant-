@@ -130,6 +130,8 @@ class TtsHelper:
         self.on_done = on_done
         self.is_speaking = False
         self._engine = None
+        self._engine_initialized: bool = False
+        self._has_bengali_voice: bool = False
         self._active_proc: Optional[subprocess.Popen] = None
         self._mci_alias: Optional[str] = None
         self._mci_stop_requested: bool = False
@@ -139,21 +141,36 @@ class TtsHelper:
         self._winrt_out_q: Optional[queue.Queue] = None
         self._winrt_lock = threading.Lock()
         self._atexit_registered: bool = False
-        self._init_engine()
+        self._gtts_backoff_until: float = 0.0
+        self._winmm_mp3_failed: bool = False
 
     def _init_engine(self):
+        if self._engine_initialized:
+            return
+        self._engine_initialized = True
         try:
             import pyttsx3
-            self._engine = pyttsx3.init()
-            self._engine.setProperty('rate', 160)
-            self._engine.setProperty('volume', 1.0)
-            voices = self._engine.getProperty('voices')
+            eng = pyttsx3.init()
+            eng.setProperty('rate', 160)
+            eng.setProperty('volume', 1.0)
+            voices = eng.getProperty('voices')
             for voice in voices:
                 if 'bengali' in voice.name.lower() or 'bangla' in voice.name.lower():
-                    self._engine.setProperty('voice', voice.id)
+                    eng.setProperty('voice', voice.id)
+                    self._has_bengali_voice = True
                     break
+            self._engine = eng
         except Exception:
             self._engine = None
+
+    def prewarm_async(self) -> None:
+        """Pre-warms offline/WinRT speech synthesizer in background so first reply has minimal latency."""
+        def _warm():
+            if sys.platform == "win32":
+                with self._winrt_lock:
+                    self._ensure_winrt_worker()
+            self._init_engine()
+        threading.Thread(target=_warm, name="tts-prewarm", daemon=True).start()
 
     @staticmethod
     def _is_bengali(text: str) -> bool:
@@ -292,19 +309,21 @@ exit 0
     def _speak_bengali_gtts(self, text: str) -> bool:
         """
         Synthesizes authentic Bengali speech using Google TTS and plays it via
-        Windows MCI (winmm.dll), falling back to STA PowerShell MediaPlayer.
+        Windows MCI (winmm.dll), falling back fast when offline or playback codec fails.
         """
+        if time.time() < self._gtts_backoff_until or self._winmm_mp3_failed:
+            return False
         tmp_path: Optional[str] = None
         ex: Optional[concurrent.futures.ThreadPoolExecutor] = None
         try:
             from gtts import gTTS
 
-            tts = gTTS(text=text, lang='bn', slow=False, timeout=4.0)
+            tts = gTTS(text=text, lang='bn', slow=False, timeout=2.2)
             tmp_fd, tmp_path = tempfile.mkstemp(suffix=".mp3")
             os.close(tmp_fd)
             ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             fut = ex.submit(tts.save, tmp_path)
-            fut.result(timeout=5.0)
+            fut.result(timeout=2.6)
             if self._mci_stop_requested or not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 128:
                 return False
 
@@ -312,8 +331,10 @@ exit 0
                 return True
             if self._mci_stop_requested:
                 return False
-            return self._play_mp3_powershell_sta(tmp_path)
+            self._winmm_mp3_failed = True
+            return False
         except Exception:
+            self._gtts_backoff_until = time.time() + 45.0
             return False
         finally:
             if ex is not None:
@@ -601,27 +622,30 @@ while ($true) {
                 print(f"[VoiceMate Voice]: {text}", flush=True)
                 try:
                     spoken = False
+                    is_bn = self._is_bengali(text)
 
                     # 1. Authentic Bengali TTS via gTTS when Bengali characters are present
-                    if self._is_bengali(text):
+                    if is_bn:
                         spoken = self._speak_bengali_gtts(text)
 
-                    # 2. Native pyttsx3 engine for offline / English speech
-                    if not spoken and not self._mci_stop_requested and self._engine:
-                        try:
-                            self._engine.say(text)
-                            self._engine.runAndWait()
-                            spoken = True
-                        except Exception:
-                            pass
+                    # 2. Windows OneCore / WinRT SpeechSynthesizer via warm persistent worker + winmm WAV
+                    if not spoken and not self._mci_stop_requested and sys.platform == "win32":
+                        spoken = self._speak_winrt_tts(text)
 
-                    # 3. Windows SAPI COM fallback
+                    # 3. Native pyttsx3 engine for offline English (or Bengali if native voice installed)
+                    if not spoken and not self._mci_stop_requested:
+                        self._init_engine()
+                        if self._engine and (not is_bn or self._has_bengali_voice):
+                            try:
+                                self._engine.say(text)
+                                self._engine.runAndWait()
+                                spoken = True
+                            except Exception:
+                                pass
+
+                    # 4. Windows SAPI COM fallback
                     if not spoken and not self._mci_stop_requested:
                         spoken = self._speak_sapi_com(text)
-
-                    # 4. Windows OneCore / WinRT SpeechSynthesizer fallback (works on modern Win 10/11)
-                    if not spoken and not self._mci_stop_requested:
-                        spoken = self._speak_winrt_tts(text)
                 finally:
                     if my_seq == self._speech_seq:
                         self.is_speaking = False
